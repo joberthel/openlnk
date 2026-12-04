@@ -30,7 +30,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <conio.h>
+#include <signal.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -238,10 +245,8 @@ static int run_self_test(void) {
 }
 
 /* =========================================================================
- * POSIX Transport & Remote FAT12/FAT16 Client Commands
+ * Desktop Transport (POSIX & Win32) & Remote FAT12/FAT16 Client Commands
  * ========================================================================= */
-
-#if !defined(_WIN32)
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -250,12 +255,222 @@ static void handle_signal(int sig) {
     g_stop_requested = 1;
 }
 
+#if defined(_WIN32)
+
+typedef struct {
+    HANDLE h;
+    uint32_t last_rx_timeout_ms;
+    uint32_t last_tx_timeout_ms;
+    bool timeouts_valid;
+} cli_desktop_hal_t;
+
+static void cli_hal_init(cli_desktop_hal_t *hal, uint32_t pace_us) {
+    (void)pace_us;
+    hal->h = INVALID_HANDLE_VALUE;
+    hal->last_rx_timeout_ms = 20UL;
+    hal->last_tx_timeout_ms = 1000UL;
+    hal->timeouts_valid = false;
+}
+
+static bool win32_normalize_com_port(const char *port_path, char *out, size_t out_cap) {
+    size_t len;
+    int n;
+
+    if ((port_path == NULL) || (port_path[0] == '\0') || (out == NULL) || (out_cap < 8U)) {
+        return false;
+    }
+    if ((strncmp(port_path, "\\\\.\\", 4) == 0) || (strncmp(port_path, "\\\\?\\", 4) == 0)) {
+        len = strlen(port_path);
+        if (len >= out_cap) {
+            return false;
+        }
+        memcpy(out, port_path, len + 1U);
+        return true;
+    }
+    if ((strchr(port_path, '\\') == NULL) && (strchr(port_path, '/') == NULL)) {
+        char base[128];
+        len = strlen(port_path);
+        if (len >= sizeof(base)) {
+            return false;
+        }
+        memcpy(base, port_path, len + 1U);
+        if ((len > 0U) && (base[len - 1U] == ':')) {
+            base[len - 1U] = '\0';
+        }
+        n = snprintf(out, out_cap, "\\\\.\\%s", base);
+        return (n > 0) && ((size_t)n < out_cap);
+    }
+    len = strlen(port_path);
+    if (len >= out_cap) {
+        return false;
+    }
+    memcpy(out, port_path, len + 1U);
+    return true;
+}
+
+static bool win32_serial_configure(HANDLE h, uint32_t bps) {
+    DCB dcb;
+    memset(&dcb, 0, sizeof(dcb));
+    dcb.DCBlength = (DWORD)sizeof(dcb);
+    if (!GetCommState(h, &dcb)) {
+        return false;
+    }
+    dcb.BaudRate = (DWORD)bps;
+    dcb.ByteSize = 8U;
+    dcb.Parity = NOPARITY;
+    dcb.StopBits = ONESTOPBIT;
+    dcb.fBinary = TRUE;
+    dcb.fParity = FALSE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    dcb.fDsrSensitivity = FALSE;
+    dcb.fTXContinueOnXoff = TRUE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fErrorChar = FALSE;
+    dcb.fNull = FALSE;
+    dcb.fRtsControl = RTS_CONTROL_ENABLE;
+    dcb.fAbortOnError = FALSE;
+    return SetCommState(h, &dcb) != 0;
+}
+
+static bool win32_update_timeouts(cli_desktop_hal_t *hal, uint32_t rx_timeout_ms, uint32_t tx_timeout_ms) {
+    COMMTIMEOUTS cto;
+    if (hal->timeouts_valid &&
+        (hal->last_rx_timeout_ms == rx_timeout_ms) &&
+        (hal->last_tx_timeout_ms == tx_timeout_ms)) {
+        return true;
+    }
+    memset(&cto, 0, sizeof(cto));
+    if (rx_timeout_ms == 0UL) {
+        cto.ReadIntervalTimeout = MAXDWORD;
+        cto.ReadTotalTimeoutMultiplier = 0UL;
+        cto.ReadTotalTimeoutConstant = 0UL;
+    } else {
+        DWORD rx_ms = (rx_timeout_ms >= 0xFFFFFFFEUL) ? 0xFFFFFFFEUL : (DWORD)rx_timeout_ms;
+        cto.ReadIntervalTimeout = MAXDWORD;
+        cto.ReadTotalTimeoutMultiplier = MAXDWORD;
+        cto.ReadTotalTimeoutConstant = rx_ms;
+    }
+    cto.WriteTotalTimeoutMultiplier = 0UL;
+    cto.WriteTotalTimeoutConstant = (tx_timeout_ms == 0UL) ? 1UL : (DWORD)tx_timeout_ms;
+    if (!SetCommTimeouts(hal->h, &cto)) {
+        return false;
+    }
+    hal->last_rx_timeout_ms = rx_timeout_ms;
+    hal->last_tx_timeout_ms = tx_timeout_ms;
+    hal->timeouts_valid = true;
+    return true;
+}
+
+static bool cli_hal_set_baud(uint32_t baudrate, void *ud) {
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
+    (void)FlushFileBuffers(hal->h);
+    return win32_serial_configure(hal->h, baudrate);
+}
+
+static int cli_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
+    DWORD got = 0UL;
+    DWORD want = (len > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)len;
+    if (!win32_update_timeouts(hal, timeout_ms, hal->last_tx_timeout_ms)) {
+        return -1;
+    }
+    if (!ReadFile(hal->h, buf, want, &got, NULL)) {
+        return -1;
+    }
+    return (int)got;
+}
+
+static int cli_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
+    size_t sent = 0U;
+    if (!win32_update_timeouts(hal, hal->last_rx_timeout_ms, timeout_ms)) {
+        return -1;
+    }
+    while (sent < len) {
+        DWORD chunk = ((len - sent) > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)(len - sent);
+        DWORD wrote = 0UL;
+        if (!WriteFile(hal->h, &buf[sent], chunk, &wrote, NULL)) {
+            return -1;
+        }
+        if (wrote == 0UL) {
+            return (sent > 0U) ? (int)sent : 0;
+        }
+        sent += (size_t)wrote;
+    }
+    return (int)sent;
+}
+
+static bool cli_open_pipe(const char *prefix, bool swap_dirs, cli_desktop_hal_t *hal) {
+    (void)prefix;
+    (void)swap_dirs;
+    (void)hal;
+    fprintf(stderr, "[openlnk] --pipe / --peer-pipe mode is POSIX-only (Linux/macOS); use --port COMx on Windows.\n");
+    return false;
+}
+
+static bool cli_open_serial(const char *port_path, cli_desktop_hal_t *hal) {
+    char norm[256];
+    HANDLE h;
+
+    if (!win32_normalize_com_port(port_path, norm, sizeof(norm))) {
+        fprintf(stderr, "[openlnk] ERROR: Invalid serial port '%s'\n",
+                (port_path != NULL) ? port_path : "");
+        return false;
+    }
+    h = CreateFileA(
+        norm,
+        GENERIC_READ | GENERIC_WRITE,
+        0UL,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[openlnk] ERROR: CreateFileA(%s) failed (err=%lu)\n",
+                norm, (unsigned long)GetLastError());
+        return false;
+    }
+    (void)SetupComm(h, 4096UL, 4096UL);
+    if (!win32_serial_configure(h, 9600UL)) {
+        fprintf(stderr, "[openlnk] ERROR: SetCommState(%s) failed (err=%lu)\n",
+                norm, (unsigned long)GetLastError());
+        CloseHandle(h);
+        return false;
+    }
+    (void)PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR | PURGE_RXABORT | PURGE_TXABORT);
+
+    hal->h = h;
+    hal->timeouts_valid = false;
+    (void)win32_update_timeouts(hal, 20UL, 1000UL);
+    return true;
+}
+
+static void cli_close_hal(cli_desktop_hal_t *hal) {
+    if (hal->h != INVALID_HANDLE_VALUE) {
+        CloseHandle(hal->h);
+        hal->h = INVALID_HANDLE_VALUE;
+    }
+}
+
+#else /* !defined(_WIN32) */
+
 typedef struct {
     int rx_fd;
     int tx_fd;
     bool is_serial;
     uint32_t pace_us;
-} cli_posix_hal_t;
+} cli_desktop_hal_t;
+
+static void cli_hal_init(cli_desktop_hal_t *hal, uint32_t pace_us) {
+    hal->rx_fd = -1;
+    hal->tx_fd = -1;
+    hal->is_serial = false;
+    hal->pace_us = pace_us;
+}
 
 static speed_t bps_to_termios_speed(uint32_t bps) {
     switch (bps) {
@@ -296,7 +511,7 @@ static bool posix_serial_configure(int fd, uint32_t bps) {
 }
 
 static bool cli_hal_set_baud(uint32_t baudrate, void *ud) {
-    cli_posix_hal_t *hal = (cli_posix_hal_t *)ud;
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
     if (!hal->is_serial) {
         return true;
     }
@@ -305,7 +520,7 @@ static bool cli_hal_set_baud(uint32_t baudrate, void *ud) {
 }
 
 static int cli_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    cli_posix_hal_t *hal = (cli_posix_hal_t *)ud;
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
     fd_set rfds;
     struct timeval tv;
     int rc;
@@ -336,7 +551,7 @@ static int cli_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud)
 }
 
 static int cli_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    cli_posix_hal_t *hal = (cli_posix_hal_t *)ud;
+    cli_desktop_hal_t *hal = (cli_desktop_hal_t *)ud;
     size_t sent = 0U;
 
     while (sent < len) {
@@ -390,7 +605,7 @@ static bool ensure_fifo(const char *path) {
     return true;
 }
 
-static bool cli_open_pipe(const char *prefix, bool swap_dirs, cli_posix_hal_t *hal) {
+static bool cli_open_pipe(const char *prefix, bool swap_dirs, cli_desktop_hal_t *hal) {
     char in_path[512];
     char out_path[512];
     const char *rx_path;
@@ -433,7 +648,7 @@ static bool cli_open_pipe(const char *prefix, bool swap_dirs, cli_posix_hal_t *h
     return true;
 }
 
-static bool cli_open_serial(const char *port_path, cli_posix_hal_t *hal) {
+static bool cli_open_serial(const char *port_path, cli_desktop_hal_t *hal) {
     int fd = open(port_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "[openlnk] ERROR: open(%s) failed: %s\n", port_path, strerror(errno));
@@ -450,7 +665,7 @@ static bool cli_open_serial(const char *port_path, cli_posix_hal_t *hal) {
     return true;
 }
 
-static void cli_close_hal(cli_posix_hal_t *hal) {
+static void cli_close_hal(cli_desktop_hal_t *hal) {
     if (hal->rx_fd >= 0) {
         close(hal->rx_fd);
     }
@@ -460,6 +675,8 @@ static void cli_close_hal(cli_posix_hal_t *hal) {
     hal->rx_fd = -1;
     hal->tx_fd = -1;
 }
+
+#endif /* !_WIN32 */
 
 /* =========================================================================
  * Remote FAT12 / FAT16 Helpers (using olnk_client_read_sectors)
@@ -1193,15 +1410,35 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
            (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx));
 
     while (!g_stop_requested) {
-        fd_set rfds;
-        struct timeval tv;
-        int rc;
-
         printf("openlnk %c:> ", (char)('A' + (char)cur_unit));
         fflush(stdout);
 
         /* Poll stdin while keeping the MS-DOS server link alive with keepalives */
+#if defined(_WIN32)
+        {
+            HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+            if ((hin != INVALID_HANDLE_VALUE) && (GetFileType(hin) == FILE_TYPE_CHAR)) {
+                while (!g_stop_requested) {
+                    if (_kbhit() != 0) {
+                        break;
+                    }
+                    Sleep(100UL);
+                    if (olnk_client_keepalive(cli) == OLNK_ERR_DISCONNECTED) {
+                        fprintf(stderr, "\n[openlnk] Link lost (keepalive timeout).\n");
+                        return 1;
+                    }
+                }
+            }
+            if (g_stop_requested) {
+                return 0;
+            }
+        }
+#else
         for (;;) {
+            fd_set rfds;
+            struct timeval tv;
+            int rc;
+
             if (g_stop_requested) {
                 return 0;
             }
@@ -1221,6 +1458,7 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
                 return 1;
             }
         }
+#endif
 
         if (fgets(line, (int)sizeof(line), stdin) == NULL) {
             break;
@@ -1279,8 +1517,6 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
     }
     return 0;
 }
-
-#endif /* !_WIN32 */
 
 /* =========================================================================
  * CLI Entrypoint
@@ -1362,14 +1598,10 @@ int main(int argc, char **argv) {
             }
         } else if ((strcmp(argv[i], "--unit") == 0) && ((i + 1) < argc)) {
             const char *uspec = argv[++i];
-#if !defined(_WIN32)
             if (!parse_unit_spec(uspec, &target_unit)) {
                 fprintf(stderr, "[openlnk] ERROR: Invalid unit '%s'\n", uspec);
                 return 2;
             }
-#else
-            (void)uspec;
-#endif
             unit_explicit = true;
         } else if ((strcmp(argv[i], "--retries") == 0) && ((i + 1) < argc)) {
             sync_retries = (uint16_t)strtoul(argv[++i], NULL, 10);
@@ -1411,36 +1643,15 @@ int main(int argc, char **argv) {
         command = "info";
     }
 
-#if defined(_WIN32)
-    (void)peer_pipe;
-    (void)max_baud_idx;
-    (void)sync_retries;
-    (void)pace_us;
-    (void)force_echo;
-    (void)rx_echo;
-    (void)unit_explicit;
-    (void)target_unit;
-    (void)cmd_arg;
-    (void)out_path;
-    (void)in_path;
-    (void)start_lba;
-    (void)sector_count;
-    (void)verify_write;
-    fprintf(stderr, "[openlnk] POSIX --port/--pipe client mode requires Linux or macOS.\n");
-    return 1;
-#else
     {
         static olnk_client_t cli;
-        cli_posix_hal_t hal;
+        cli_desktop_hal_t hal;
         olnk_transport_t tr;
         olnk_session_sync_resp_t sresp;
         olnk_map_config_resp_t mresp;
         int rc = 0;
 
-        hal.rx_fd = -1;
-        hal.tx_fd = -1;
-        hal.is_serial = false;
-        hal.pace_us = pace_us;
+        cli_hal_init(&hal, pace_us);
 
         if (pipe_prefix != NULL) {
             if (!cli_open_pipe(pipe_prefix, peer_pipe, &hal)) {
@@ -1537,5 +1748,4 @@ int main(int argc, char **argv) {
         cli_close_hal(&hal);
         return rc;
     }
-#endif
 }

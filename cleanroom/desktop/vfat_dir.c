@@ -1,7 +1,7 @@
 /* cleanroom/desktop/vfat_dir.c
  *
  * Clean-room Desktop Virtual FAT16 (Read-Write & Read-Only) Directory Backend.
- * Strictly ISO C99 + POSIX.1-2008 (with clean _WIN32 stub for MSVC /W4 /WX).
+ * Strictly ISO C99 + POSIX.1-2008 / Win32 (MSVC /W4 /WX clean).
  */
 
 #if !defined(_WIN32)
@@ -22,107 +22,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
-
-struct vfat_dir_drive {
-    int unused;
-};
-
-vfat_dir_drive_t *vfat_dir_open(const char *root_path, bool read_only, const char *volume_label) {
-    (void)root_path;
-    (void)read_only;
-    (void)volume_label;
-    fprintf(stderr, "[opensvr] Virtual FAT16 --dir mode requires POSIX (Linux/macOS).\n");
-    return NULL;
-}
-
-void vfat_dir_close(vfat_dir_drive_t *drv) {
-    (void)drv;
-}
-
-uint16_t vfat_dir_get_info(vfat_dir_drive_t *drv, olnk_drive_info_t *out_info) {
-    (void)drv;
-    if (out_info != NULL) {
-        memset(out_info, 0, sizeof(*out_info));
-    }
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
-uint16_t vfat_dir_media_check(
-    vfat_dir_drive_t *drv,
-    uint8_t media_descriptor,
-    uint8_t *out_media_status,
-    olnk_drive_info_t *out_info
-) {
-    (void)drv;
-    (void)media_descriptor;
-    if (out_media_status != NULL) {
-        *out_media_status = (uint8_t)OLNK_MEDIA_UNSURE;
-    }
-    if (out_info != NULL) {
-        memset(out_info, 0, sizeof(*out_info));
-    }
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
-uint16_t vfat_dir_build_bpb(vfat_dir_drive_t *drv, uint8_t media_descriptor, olnk_dos_bpb_t *out_bpb) {
-    (void)drv;
-    (void)media_descriptor;
-    (void)out_bpb;
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
-uint16_t vfat_dir_read_sectors(
-    vfat_dir_drive_t *drv,
-    uint32_t start_lba,
-    uint16_t sector_count,
-    uint8_t *out_buf,
-    uint16_t *out_transferred
-) {
-    (void)drv;
-    (void)start_lba;
-    (void)sector_count;
-    (void)out_buf;
-    if (out_transferred != NULL) {
-        *out_transferred = 0U;
-    }
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
-uint16_t vfat_dir_write_sectors(
-    vfat_dir_drive_t *drv,
-    uint32_t start_lba,
-    uint16_t sector_count,
-    const uint8_t *in_buf,
-    uint16_t *out_transferred,
-    bool verify
-) {
-    (void)drv;
-    (void)start_lba;
-    (void)sector_count;
-    (void)in_buf;
-    (void)verify;
-    if (out_transferred != NULL) {
-        *out_transferred = 0U;
-    }
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
-uint16_t vfat_dir_set_media_id(vfat_dir_drive_t *drv, const olnk_generic_ioctl_mid_t *mid) {
-    (void)drv;
-    (void)mid;
-    return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-}
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <sys/stat.h>
 #else /* POSIX (macOS / Linux) */
-
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #define VFAT_BPS            512U
 #define VFAT_ROOT_ENTRIES   512U
@@ -222,9 +137,73 @@ struct vfat_dir_drive {
  * ========================================================================= */
 
 static uint64_t vfat_now_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
     struct timeval tv;
     (void)gettimeofday(&tv, NULL);
     return ((uint64_t)tv.tv_sec * 1000ULL) + ((uint64_t)tv.tv_usec / 1000ULL);
+#endif
+}
+
+static bool vfat_join_path(char *dst, size_t dst_cap, const char *dir, const char *name) {
+    size_t dlen;
+    int n;
+    if ((dst == NULL) || (dst_cap == 0U) || (dir == NULL) || (name == NULL)) {
+        return false;
+    }
+    dlen = strlen(dir);
+    if ((dlen > 0U) && ((dir[dlen - 1U] == '/') || (dir[dlen - 1U] == '\\'))) {
+        n = snprintf(dst, dst_cap, "%s%s", dir, name);
+    } else {
+        n = snprintf(dst, dst_cap, "%s/%s", dir, name);
+    }
+    return (n > 0) && ((size_t)n < dst_cap);
+}
+
+static bool vfat_path_is_dir(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if ((path == NULL) || (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad))) {
+        return false;
+    }
+    return (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0UL;
+#else
+    struct stat st;
+    return (path != NULL) && (stat(path, &st) == 0) && S_ISDIR(st.st_mode);
+#endif
+}
+
+static void vfat_host_mkdir(const char *path) {
+#if defined(_WIN32)
+    (void)_mkdir(path);
+#else
+    (void)mkdir(path, 0755);
+#endif
+}
+
+static void vfat_host_unlink(const char *path) {
+#if defined(_WIN32)
+    (void)DeleteFileA(path);
+#else
+    (void)unlink(path);
+#endif
+}
+
+static void vfat_host_rmdir(const char *path) {
+#if defined(_WIN32)
+    (void)_rmdir(path);
+#else
+    (void)rmdir(path);
+#endif
+}
+
+static bool vfat_host_rename_replace(const char *tmp_path, const char *host_path) {
+#if defined(_WIN32)
+    return MoveFileExA(tmp_path, host_path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(tmp_path, host_path) == 0;
+#endif
 }
 
 static void vfat_copy_str(char *dst, size_t dst_cap, const char *src) {
@@ -469,11 +448,64 @@ static int cmp_host_entry(const void *a, const void *b) {
 }
 
 static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
-    DIR *dp;
-    struct dirent *de;
     host_entry_t *list = NULL;
     size_t count = 0U;
     size_t cap = 0U;
+#if defined(_WIN32)
+    char pattern[VFAT_MAX_PATH];
+    WIN32_FIND_DATAA wfd;
+    HANDLE hfind;
+
+    *out_list = NULL;
+    if (!vfat_join_path(pattern, sizeof(pattern), dir_path, "*")) {
+        return 0U;
+    }
+    hfind = FindFirstFileA(pattern, &wfd);
+    if (hfind == INVALID_HANDLE_VALUE) {
+        return 0U;
+    }
+
+    do {
+        char child[VFAT_MAX_PATH];
+        struct _stat st;
+        bool is_dir;
+
+        if (vfat_is_ignored_host_name(wfd.cFileName)) {
+            continue;
+        }
+        if ((wfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0UL) {
+            continue; /* Skip reparse points / symlinks */
+        }
+        if (!vfat_join_path(child, sizeof(child), dir_path, wfd.cFileName)) {
+            continue;
+        }
+        is_dir = (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0UL;
+        if ((!is_dir) && (wfd.nFileSizeHigh != 0UL)) {
+            continue; /* FAT16 does not support >= 4 GiB files */
+        }
+        if (count >= cap) {
+            size_t new_cap = (cap == 0U) ? 32U : (cap * 2U);
+            host_entry_t *nl = (host_entry_t *)realloc(list, new_cap * sizeof(host_entry_t));
+            if (nl == NULL) {
+                break;
+            }
+            list = nl;
+            cap = new_cap;
+        }
+
+        memset(&list[count], 0, sizeof(host_entry_t));
+        vfat_copy_str(list[count].name, sizeof(list[count].name), wfd.cFileName);
+        vfat_copy_str(list[count].full_path, sizeof(list[count].full_path), child);
+        list[count].is_dir = is_dir;
+        list[count].size = is_dir ? 0UL : (uint32_t)wfd.nFileSizeLow;
+        list[count].mtime = (_stat(child, &st) == 0) ? st.st_mtime : (time_t)0;
+        count += 1U;
+    } while (FindNextFileA(hfind, &wfd) != 0);
+
+    FindClose(hfind);
+#else
+    DIR *dp;
+    struct dirent *de;
 
     *out_list = NULL;
     dp = opendir(dir_path);
@@ -484,13 +516,11 @@ static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
     while ((de = readdir(dp)) != NULL) {
         char child[VFAT_MAX_PATH];
         struct stat st;
-        int n;
 
         if (vfat_is_ignored_host_name(de->d_name)) {
             continue;
         }
-        n = snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
-        if ((n <= 0) || ((size_t)n >= sizeof(child))) {
+        if (!vfat_join_path(child, sizeof(child), dir_path, de->d_name)) {
             continue;
         }
         if (lstat(child, &st) != 0) {
@@ -520,6 +550,7 @@ static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
     }
 
     closedir(dp);
+#endif
     if (count > 1U) {
         qsort(list, count, sizeof(host_entry_t), cmp_host_entry);
     }
@@ -1112,7 +1143,7 @@ static bool vfat_write_chain_to_host_file(
     cbuf = (uint8_t *)malloc(drv->cluster_bytes);
     if (cbuf == NULL) {
         fclose(fp);
-        (void)unlink(tmp_path);
+        vfat_host_unlink(tmp_path);
         return false;
     }
 
@@ -1121,14 +1152,14 @@ static bool vfat_write_chain_to_host_file(
         if ((cur < 2U) || (cur >= (uint16_t)(drv->num_clusters + 2U))) {
             free(cbuf);
             fclose(fp);
-            (void)unlink(tmp_path);
+            vfat_host_unlink(tmp_path);
             return false;
         }
         vfat_read_cluster(drv, cur, cbuf);
         if (fwrite(cbuf, 1U, (size_t)chunk, fp) != (size_t)chunk) {
             free(cbuf);
             fclose(fp);
-            (void)unlink(tmp_path);
+            vfat_host_unlink(tmp_path);
             return false;
         }
         rem -= chunk;
@@ -1139,11 +1170,11 @@ static bool vfat_write_chain_to_host_file(
 
     free(cbuf);
     if (fclose(fp) != 0) {
-        (void)unlink(tmp_path);
+        vfat_host_unlink(tmp_path);
         return false;
     }
-    if (rename(tmp_path, host_path) != 0) {
-        (void)unlink(tmp_path);
+    if (!vfat_host_rename_replace(tmp_path, host_path)) {
+        vfat_host_unlink(tmp_path);
         return false;
     }
     return true;
@@ -1225,8 +1256,7 @@ static void vfat_sync_walk_dir(
             if (tn != NULL) {
                 vfat_copy_str(host_child, sizeof(host_child), tn->host_path);
             } else {
-                int n = snprintf(host_child, sizeof(host_child), "%s/%s", host_dir, dos_comp);
-                if ((n <= 0) || ((size_t)n >= sizeof(host_child))) {
+                if (!vfat_join_path(host_child, sizeof(host_child), host_dir, dos_comp)) {
                     continue;
                 }
             }
@@ -1239,7 +1269,7 @@ static void vfat_sync_walk_dir(
                     continue;
                 }
                 if (tn == NULL) {
-                    (void)mkdir(host_child, 0755);
+                    vfat_host_mkdir(host_child);
                     tn = vfat_add_tracked(drv, dos_rel, host_child, true, fclus, 0UL, drv->write_gen);
                 } else {
                     tn->seen_in_walk = true;
@@ -1318,13 +1348,13 @@ static void vfat_sync_to_host(vfat_dir_drive_t *drv) {
                     (void)vfat_get_or_create_dirty(drv, c);
                 }
             }
-            (void)unlink(drv->tracked[i].host_path);
+            vfat_host_unlink(drv->tracked[i].host_path);
         }
     }
     for (i = drv->tracked_count; i > 0U; --i) {
         size_t idx = i - 1U;
         if ((!drv->tracked[idx].seen_in_walk) && drv->tracked[idx].is_dir) {
-            (void)rmdir(drv->tracked[idx].host_path);
+            vfat_host_rmdir(drv->tracked[idx].host_path);
         }
     }
 
@@ -1360,11 +1390,10 @@ vfat_dir_drive_t *vfat_dir_open(
     bool read_only,
     const char *volume_label
 ) {
-    struct stat st;
     vfat_dir_drive_t *drv;
     const char *base_name;
 
-    if ((root_path == NULL) || (stat(root_path, &st) != 0) || (!S_ISDIR(st.st_mode))) {
+    if (!vfat_path_is_dir(root_path)) {
         fprintf(stderr, "[opensvr] ERROR: Not a directory: '%s'\n",
                 (root_path != NULL) ? root_path : "");
         return NULL;
@@ -1376,10 +1405,16 @@ vfat_dir_drive_t *vfat_dir_open(
     }
 
     vfat_copy_str(drv->root_path, sizeof(drv->root_path), root_path);
-    /* Strip trailing slashes (except "/") */
+    /* Strip trailing slashes (except "/" or "X:\") */
     {
         size_t rlen = strlen(drv->root_path);
-        while ((rlen > 1U) && (drv->root_path[rlen - 1U] == '/')) {
+        while ((rlen > 1U) &&
+               ((drv->root_path[rlen - 1U] == '/') || (drv->root_path[rlen - 1U] == '\\'))) {
+#if defined(_WIN32)
+            if ((rlen == 3U) && (drv->root_path[1] == ':')) {
+                break;
+            }
+#endif
             drv->root_path[--rlen] = '\0';
         }
     }
@@ -1390,6 +1425,10 @@ vfat_dir_drive_t *vfat_dir_open(
         base_name = volume_label;
     } else {
         const char *slash = strrchr(drv->root_path, '/');
+        const char *bslash = strrchr(drv->root_path, '\\');
+        if ((bslash != NULL) && ((slash == NULL) || (bslash > slash))) {
+            slash = bslash;
+        }
         base_name = ((slash != NULL) && (slash[1] != '\0')) ? (slash + 1) : "OPENLNK_DIR";
     }
     {
@@ -1646,5 +1685,3 @@ uint16_t vfat_dir_set_media_id(vfat_dir_drive_t *drv, const olnk_generic_ioctl_m
     drv->info.removable = true;
     return OLNK_DOS_STATUS_DONE;
 }
-
-#endif /* !_WIN32 */
