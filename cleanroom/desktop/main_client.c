@@ -26,9 +26,11 @@
 #include "openlnk/version.h"
 
 #include <ctype.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -40,7 +42,6 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -127,128 +128,13 @@ static bool cli_st_cli_set_baud(uint32_t baud, void *ud) {
     return true;
 }
 
-static int run_self_test(void) {
-    static uint8_t disk_img[OLNK_SECTOR_SIZE * 64U];
-    static uint8_t wr_20k[OLNK_SECTOR_SIZE * 40U];
-    static uint8_t rd_20k[OLNK_SECTOR_SIZE * 40U];
-    static olnk_server_t srv;
-    static olnk_client_t cli;
-    static cli_loopback_t lb;
+static int run_self_test(void);
 
-    olnk_mem_drive_t drv;
-    olnk_transport_t srv_tr;
-    olnk_transport_t cli_tr;
-    olnk_session_sync_resp_t sresp;
-    olnk_map_config_resp_t mresp;
-    olnk_get_drive_info_resp_t iresp;
-    olnk_media_check_resp_t mcresp;
-    olnk_build_bpb_resp_t bresp;
-    olnk_sector_io_resp_t ior;
-    olnk_generic_ioctl_mid_t mid;
-    uint16_t dos_st = 0U;
-    size_t i;
-
-    memset(&lb, 0, sizeof(lb));
-    memset(disk_img, 0, sizeof(disk_img));
-    olnk_fat_build_synthetic_vbr(disk_img, 64UL, 0xF8U, "OPENLNK_CLI", 0x20261127UL);
-    olnk_mem_drive_init(&drv, disk_img, 64UL);
-
-    lb.srv = &srv;
-    lb.cli_baud = 9600UL;
-    lb.srv_baud = 9600UL;
-
-    memset(&srv_tr, 0, sizeof(srv_tr));
-    srv_tr.write = cli_st_srv_write;
-    srv_tr.set_baud = cli_st_srv_set_baud;
-    srv_tr.user_data = &lb;
-
-    memset(&cli_tr, 0, sizeof(cli_tr));
-    cli_tr.read = cli_st_cli_read;
-    cli_tr.write = cli_st_cli_write;
-    cli_tr.set_baud = cli_st_cli_set_baud;
-    cli_tr.user_data = &lb;
-
-    if ((olnk_server_init(&srv, srv_tr, olnk_mem_drive_ops(&drv)) != OLNK_OK) ||
-        (olnk_client_init(&cli, cli_tr) != OLNK_OK)) {
-        return 1;
-    }
-
-    if ((olnk_client_connect(&cli, 2U) != OLNK_OK) ||
-        (lb.cli_baud != 115200UL) || (lb.srv_baud != 115200UL)) {
-        fprintf(stderr, "openlnk self-test FAIL: connect/baud\n");
-        return 2;
-    }
-    if ((olnk_client_session_sync(&cli, false, &sresp) != OLNK_OK) ||
-        (sresp.ready_flag != 1U) || (sresp.max_block_size != 8192U)) {
-        fprintf(stderr, "openlnk self-test FAIL: session_sync\n");
-        return 3;
-    }
-    if ((olnk_client_map_config(&cli, 8U, 3U, &mresp) != OLNK_OK) ||
-        (mresp.server_drive_count != 1U) || (mresp.drive_map_resp[0] != 0U)) {
-        fprintf(stderr, "openlnk self-test FAIL: map_config\n");
-        return 4;
-    }
-    if ((olnk_client_get_drive_info(&cli, 0U, &iresp) != OLNK_OK) ||
-        (strcmp(iresp.volume_label, "OPENLNK_CLI") != 0)) {
-        fprintf(stderr, "openlnk self-test FAIL: get_drive_info\n");
-        return 5;
-    }
-    if ((olnk_client_media_check(&cli, 0U, 0xF8U, &mcresp) != OLNK_OK) ||
-        ((mcresp.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
-        (mcresp.media_status != OLNK_MEDIA_UNCHANGED)) {
-        fprintf(stderr, "openlnk self-test FAIL: media_check\n");
-        return 6;
-    }
-    if ((olnk_client_build_bpb(&cli, 0U, 0xF8U, &bresp) != OLNK_OK) ||
-        (!bresp.has_bpb) || (bresp.bpb.bytes_per_sector != 512U) ||
-        (bresp.bpb.total_sectors_16 != 64U)) {
-        fprintf(stderr, "openlnk self-test FAIL: build_bpb\n");
-        return 7;
-    }
-    if ((olnk_client_get_media_id(&cli, 0U, &dos_st, &mid) != OLNK_OK) ||
-        ((dos_st & OLNK_DOS_STATUS_ERROR) != 0U) ||
-        (mid.serial_number != 0x20261127UL)) {
-        fprintf(stderr, "openlnk self-test FAIL: generic_ioctl get_mid\n");
-        return 8;
-    }
-
-    for (i = 0U; i < sizeof(wr_20k); ++i) {
-        wr_20k[i] = (uint8_t)((i * 53U + 17U) & 0xFFU);
-    }
-    if ((olnk_client_write_sectors(&cli, 0U, 0xF8U, 10UL, 40U, 512U, wr_20k, true, &ior) != OLNK_OK) ||
-        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
-        (ior.sectors_transferred != 40U)) {
-        fprintf(stderr, "openlnk self-test FAIL: 20 KiB write_verify\n");
-        return 9;
-    }
-    if ((olnk_client_read_sectors(&cli, 0U, 0xF8U, 10UL, 40U, 512U, rd_20k, (uint32_t)sizeof(rd_20k), &ior) != OLNK_OK) ||
-        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
-        (ior.sectors_transferred != 40U) ||
-        (memcmp(wr_20k, rd_20k, sizeof(wr_20k)) != 0)) {
-        fprintf(stderr, "openlnk self-test FAIL: 20 KiB read_sectors\n");
-        return 10;
-    }
-    if (olnk_client_keepalive(&cli) != OLNK_OK) {
-        fprintf(stderr, "openlnk self-test FAIL: keepalive\n");
-        return 11;
-    }
-
-    printf(
-        "openlnk self-test PASSED (baud=%lu, rpcs=%lu, rd_sec=%lu, wr_sec=%lu, ka=%lu)\n",
-        (unsigned long)lb.cli_baud,
-        (unsigned long)cli.rpc_count,
-        (unsigned long)cli.sectors_read_total,
-        (unsigned long)cli.sectors_written_total,
-        (unsigned long)cli.link.keepalives_ok
-    );
-    return 0;
-}
+static volatile sig_atomic_t g_stop_requested = 0;
 
 /* =========================================================================
  * Desktop Transport (POSIX & Win32) & Remote FAT12/FAT16 Client Commands
  * ========================================================================= */
-
-static volatile sig_atomic_t g_stop_requested = 0;
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -679,7 +565,7 @@ static void cli_close_hal(cli_desktop_hal_t *hal) {
 #endif /* !_WIN32 */
 
 /* =========================================================================
- * Remote FAT12 / FAT16 Helpers (using olnk_client_read_sectors)
+ * Remote FAT12 / FAT16 Helpers (using olnk_client_read/write_sectors)
  * ========================================================================= */
 
 typedef struct {
@@ -691,6 +577,7 @@ typedef struct {
     uint32_t root_start_lba;
     uint32_t root_sectors;
     uint32_t data_start_lba;
+    uint32_t max_cluster;
     bool is_fat12;
 
     /* 2-sector FAT window cache (covers FAT12 entries spanning sector boundary) */
@@ -819,6 +706,21 @@ static bool remote_fat_mount(olnk_client_t *cli, uint8_t unit, remote_fat_vol_t 
                    ? (data_sectors / (uint32_t)bresp.bpb.sectors_per_cluster)
                    : 0UL;
     vol->is_fat12 = (clusters < 4085UL);
+    {
+        uint32_t fat_bytes = (uint32_t)bresp.bpb.sectors_per_fat * (uint32_t)vol->bps;
+        uint32_t fat_limit = vol->is_fat12
+                                 ? ((fat_bytes * 2UL) / 3UL)
+                                 : (fat_bytes / 2UL);
+        uint32_t data_max = (clusters >= 1UL) ? (clusters + 1UL) : 1UL;
+        uint32_t spec_max = vol->is_fat12 ? 0x0FF6UL : 0xFFF6UL;
+        vol->max_cluster = data_max;
+        if ((fat_limit > 0UL) && ((fat_limit - 1UL) < vol->max_cluster)) {
+            vol->max_cluster = fat_limit - 1UL;
+        }
+        if (spec_max < vol->max_cluster) {
+            vol->max_cluster = spec_max;
+        }
+    }
     vol->fat_cache_secs = 0U;
     return true;
 }
@@ -873,6 +775,135 @@ static bool remote_fat_is_eof(const remote_fat_vol_t *vol, uint16_t cluster) {
     return vol->is_fat12 ? (cluster >= 0x0FF8U) : (cluster >= 0xFFF8U);
 }
 
+static uint16_t remote_fat_eof_val(const remote_fat_vol_t *vol) {
+    return vol->is_fat12 ? 0x0FFFU : 0xFFFFU;
+}
+
+static bool remote_fat_set_cluster(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t cluster,
+    uint16_t value
+) {
+    uint8_t buf[OLNK_SECTOR_SIZE * 2U];
+    uint32_t fat_byte_off;
+    uint32_t sec_off;
+    uint32_t off_in_sec;
+    uint16_t need_secs;
+    uint8_t fat_idx;
+    olnk_sector_io_resp_t ior;
+
+    if ((cluster < 2U) || ((uint32_t)cluster > vol->max_cluster)) {
+        return false;
+    }
+
+    fat_byte_off = vol->is_fat12
+                       ? (((uint32_t)cluster * 3UL) / 2UL)
+                       : ((uint32_t)cluster * 2UL);
+    sec_off = fat_byte_off / (uint32_t)vol->bps;
+    off_in_sec = fat_byte_off % (uint32_t)vol->bps;
+    need_secs = ((off_in_sec + 1UL) >= (uint32_t)vol->bps) ? 2U : 1U;
+    if ((sec_off + (uint32_t)need_secs) > (uint32_t)vol->bpb.sectors_per_fat) {
+        need_secs = 1U;
+    }
+
+    if ((olnk_client_read_sectors(
+             cli, vol->unit, vol->bpb.media_descriptor,
+             vol->fat_start_lba + sec_off, need_secs, vol->bps,
+             buf, (uint32_t)sizeof(buf), &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        return false;
+    }
+
+    if (vol->is_fat12) {
+        uint16_t raw = olnk_read_u16_le(&buf[off_in_sec]);
+        if ((cluster & 1U) != 0U) {
+            raw = (uint16_t)((raw & 0x000FU) | (((uint32_t)(value & 0x0FFFU) << 4U) & 0xFFF0U));
+        } else {
+            raw = (uint16_t)((raw & 0xF000U) | (value & 0x0FFFU));
+        }
+        olnk_write_u16_le(&buf[off_in_sec], raw);
+    } else {
+        olnk_write_u16_le(&buf[off_in_sec], value);
+    }
+
+    for (fat_idx = 0U; fat_idx < vol->bpb.num_fats; ++fat_idx) {
+        uint32_t target_lba = vol->fat_start_lba +
+                              ((uint32_t)fat_idx * (uint32_t)vol->bpb.sectors_per_fat) +
+                              sec_off;
+        if ((olnk_client_write_sectors(
+                 cli, vol->unit, vol->bpb.media_descriptor,
+                 target_lba, need_secs, vol->bps, buf, false, &ior) != OLNK_OK) ||
+            ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+            return false;
+        }
+    }
+
+    vol->fat_cache_secs = 0U;
+    return true;
+}
+
+static bool remote_fat_alloc_cluster(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t hint,
+    uint16_t *out_cluster
+) {
+    uint32_t total;
+    uint32_t start;
+    uint32_t step;
+
+    if (vol->max_cluster < 2UL) {
+        fprintf(stderr, "[openlnk] ERROR: No data clusters available on volume\n");
+        return false;
+    }
+
+    total = vol->max_cluster - 1UL;
+    start = ((hint >= 2U) && ((uint32_t)hint <= vol->max_cluster))
+                ? (uint32_t)(hint - 2U)
+                : 0UL;
+
+    for (step = 0UL; step < total; ++step) {
+        uint16_t cand = (uint16_t)(2UL + ((start + step) % total));
+        uint16_t val = 0U;
+        if (!remote_fat_next_cluster(cli, vol, cand, &val)) {
+            return false;
+        }
+        if (val == 0U) {
+            if (!remote_fat_set_cluster(cli, vol, cand, remote_fat_eof_val(vol))) {
+                return false;
+            }
+            *out_cluster = cand;
+            return true;
+        }
+    }
+
+    fprintf(stderr, "[openlnk] ERROR: Remote volume is full (no free clusters)\n");
+    return false;
+}
+
+static bool remote_fat_free_chain(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t start_cluster
+) {
+    uint16_t cur = start_cluster;
+    uint32_t guard = 0UL;
+
+    while ((cur >= 2U) && (!remote_fat_is_eof(vol, cur)) && (guard <= vol->max_cluster)) {
+        uint16_t next = 0U;
+        if (!remote_fat_next_cluster(cli, vol, cur, &next)) {
+            return false;
+        }
+        if (!remote_fat_set_cluster(cli, vol, cur, 0U)) {
+            return false;
+        }
+        cur = next;
+        guard += 1UL;
+    }
+    return true;
+}
+
 static void format_83_name(const uint8_t ent[32], char out[16]) {
     size_t pos = 0U;
     size_t i;
@@ -923,6 +954,8 @@ typedef struct {
     uint8_t attr;
     uint16_t start_cluster;
     uint32_t file_size;
+    uint32_t entry_lba;
+    uint16_t entry_off;
     char name[16];
 } fat_dirent_t;
 
@@ -995,6 +1028,8 @@ static bool scan_dir_entries(
                         out_match->is_dir = ((attr & 0x10U) != 0U);
                         out_match->start_cluster = olnk_read_u16_le(&ent[26]);
                         out_match->file_size = olnk_read_u32_le(&ent[28]);
+                        out_match->entry_lba = lba;
+                        out_match->entry_off = (uint16_t)off;
                         format_83_name(ent, out_match->name);
                     }
                     return true;
@@ -1091,8 +1126,270 @@ static bool resolve_fat_path(
     return true;
 }
 
+static void fat_encode_now(uint16_t *out_time, uint16_t *out_date) {
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    if ((tm_info != NULL) && (tm_info->tm_year >= 80)) {
+        unsigned int yr = (unsigned int)(tm_info->tm_year - 80);
+        unsigned int mo = (unsigned int)(tm_info->tm_mon + 1);
+        unsigned int dy = (unsigned int)tm_info->tm_mday;
+        unsigned int hr = (unsigned int)tm_info->tm_hour;
+        unsigned int mn = (unsigned int)tm_info->tm_min;
+        unsigned int sc = (unsigned int)(tm_info->tm_sec / 2);
+        if (yr > 127U) {
+            yr = 127U;
+        }
+        *out_time = (uint16_t)(((hr & 0x1FU) << 11U) | ((mn & 0x3FU) << 5U) | (sc & 0x1FU));
+        *out_date = (uint16_t)(((yr & 0x7FU) << 9U) | ((mo & 0x0FU) << 5U) | (dy & 0x1FU));
+    } else {
+        *out_time = 0U;
+        *out_date = (uint16_t)(((46U & 0x7FU) << 9U) | (1U << 5U) | 1U); /* 2026-01-01 */
+    }
+}
+
+static bool fat_zero_cluster(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t cluster
+) {
+    static uint8_t zero_sec[OLNK_SECTOR_SIZE];
+    uint32_t base_lba = vol->data_start_lba +
+                        ((uint32_t)(cluster - 2U) * (uint32_t)vol->bpb.sectors_per_cluster);
+    uint16_t s;
+    olnk_sector_io_resp_t ior;
+
+    memset(zero_sec, 0, sizeof(zero_sec));
+    for (s = 0U; s < (uint16_t)vol->bpb.sectors_per_cluster; ++s) {
+        if ((olnk_client_write_sectors(
+                 cli, vol->unit, vol->bpb.media_descriptor,
+                 base_lba + (uint32_t)s, 1U, vol->bps, zero_sec, false, &ior) != OLNK_OK) ||
+            ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fat_find_free_dirent_slot(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t dir_cluster,
+    uint32_t *out_lba,
+    uint16_t *out_off
+) {
+    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    uint16_t cur_cluster = dir_cluster;
+    uint16_t last_cluster = dir_cluster;
+    uint32_t sec_idx = 0UL;
+
+    for (;;) {
+        uint32_t lba;
+        olnk_sector_io_resp_t ior;
+        size_t off;
+
+        if (dir_cluster == 0U) {
+            if (sec_idx >= vol->root_sectors) {
+                fprintf(stderr, "[openlnk] ERROR: Root directory is full\n");
+                return false;
+            }
+            lba = vol->root_start_lba + sec_idx;
+            sec_idx += 1UL;
+        } else {
+            if (remote_fat_is_eof(vol, cur_cluster)) {
+                uint16_t new_cluster = 0U;
+                if (!remote_fat_alloc_cluster(cli, vol, (uint16_t)(last_cluster + 1U), &new_cluster)) {
+                    return false;
+                }
+                if (!fat_zero_cluster(cli, vol, new_cluster)) {
+                    (void)remote_fat_set_cluster(cli, vol, new_cluster, 0U);
+                    return false;
+                }
+                if (!remote_fat_set_cluster(cli, vol, last_cluster, new_cluster)) {
+                    (void)remote_fat_set_cluster(cli, vol, new_cluster, 0U);
+                    return false;
+                }
+                *out_lba = vol->data_start_lba +
+                           ((uint32_t)(new_cluster - 2U) * (uint32_t)vol->bpb.sectors_per_cluster);
+                *out_off = 0U;
+                return true;
+            }
+            lba = vol->data_start_lba +
+                  ((uint32_t)(cur_cluster - 2U) * (uint32_t)vol->bpb.sectors_per_cluster) +
+                  sec_idx;
+            sec_idx += 1UL;
+            if (sec_idx >= (uint32_t)vol->bpb.sectors_per_cluster) {
+                sec_idx = 0UL;
+                last_cluster = cur_cluster;
+                if (!remote_fat_next_cluster(cli, vol, cur_cluster, &cur_cluster)) {
+                    return false;
+                }
+            }
+        }
+
+        if ((olnk_client_read_sectors(
+                 cli, vol->unit, vol->bpb.media_descriptor, lba, 1U, vol->bps,
+                 sec_buf, (uint32_t)sizeof(sec_buf), &ior) != OLNK_OK) ||
+            ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+            return false;
+        }
+
+        for (off = 0U; (off + 32U) <= (size_t)vol->bps; off += 32U) {
+            if ((sec_buf[off] == 0x00U) || (sec_buf[off] == 0xE5U)) {
+                *out_lba = lba;
+                *out_off = (uint16_t)off;
+                return true;
+            }
+        }
+    }
+}
+
+static bool fat_write_dirent(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint32_t lba,
+    uint16_t off,
+    const uint8_t ent32[32]
+) {
+    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    olnk_sector_io_resp_t ior;
+
+    if ((olnk_client_read_sectors(
+             cli, vol->unit, vol->bpb.media_descriptor, lba, 1U, vol->bps,
+             sec_buf, (uint32_t)sizeof(sec_buf), &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        return false;
+    }
+    memcpy(&sec_buf[off], ent32, 32U);
+    if ((olnk_client_write_sectors(
+             cli, vol->unit, vol->bpb.media_descriptor, lba, 1U, vol->bps,
+             sec_buf, false, &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        return false;
+    }
+    return true;
+}
+
+static bool resolve_parent_dir(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    const char *path,
+    uint16_t *out_parent_cluster,
+    uint8_t out_83[11],
+    char out_leaf[16]
+) {
+    char buf[256];
+    size_t len;
+    const char *p;
+    char *last_sep = NULL;
+    char *leaf;
+
+    if ((path == NULL) || (path[0] == '\0')) {
+        return false;
+    }
+    p = path;
+    while ((*p == '/') || (*p == '\\')) {
+        ++p;
+    }
+    len = strlen(p);
+    while ((len > 0U) && ((p[len - 1U] == '/') || (p[len - 1U] == '\\'))) {
+        len -= 1U;
+    }
+    if ((len == 0U) || (len >= sizeof(buf))) {
+        return false;
+    }
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+
+    {
+        char *s;
+        for (s = buf; *s != '\0'; ++s) {
+            if ((*s == '/') || (*s == '\\')) {
+                last_sep = s;
+            }
+        }
+    }
+
+    if (last_sep == NULL) {
+        *out_parent_cluster = 0U;
+        leaf = buf;
+    } else {
+        fat_dirent_t parent_ent;
+        *last_sep = '\0';
+        leaf = last_sep + 1;
+        if (!resolve_fat_path(cli, vol, buf, &parent_ent) || (!parent_ent.is_dir)) {
+            fprintf(stderr, "[openlnk] ERROR: Parent directory not found: %s\n", buf);
+            return false;
+        }
+        *out_parent_cluster = parent_ent.start_cluster;
+    }
+
+    if ((leaf[0] == '\0') || (strcmp(leaf, ".") == 0) || (strcmp(leaf, "..") == 0)) {
+        return false;
+    }
+
+    make_83_pattern(leaf, out_83);
+    if (out_leaf != NULL) {
+        uint8_t tmp_ent[32];
+        memset(tmp_ent, 0, sizeof(tmp_ent));
+        memcpy(tmp_ent, out_83, 11U);
+        format_83_name(tmp_ent, out_leaf);
+    }
+    return true;
+}
+
+static bool fat_is_dir_empty(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t dir_cluster,
+    bool *out_empty
+) {
+    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    uint16_t cur_cluster = dir_cluster;
+    uint32_t sec_idx = 0UL;
+
+    *out_empty = true;
+    while (!remote_fat_is_eof(vol, cur_cluster)) {
+        uint32_t lba = vol->data_start_lba +
+                       ((uint32_t)(cur_cluster - 2U) * (uint32_t)vol->bpb.sectors_per_cluster) +
+                       sec_idx;
+        olnk_sector_io_resp_t ior;
+        size_t off;
+
+        if ((olnk_client_read_sectors(
+                 cli, vol->unit, vol->bpb.media_descriptor, lba, 1U, vol->bps,
+                 sec_buf, (uint32_t)sizeof(sec_buf), &ior) != OLNK_OK) ||
+            ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+            return false;
+        }
+        for (off = 0U; (off + 32U) <= (size_t)vol->bps; off += 32U) {
+            const uint8_t *ent = &sec_buf[off];
+            uint8_t attr = ent[11];
+            if (ent[0] == 0x00U) {
+                return true;
+            }
+            if ((ent[0] == 0xE5U) || (attr == 0x0FU) || ((attr & 0x08U) != 0U)) {
+                continue;
+            }
+            if ((memcmp(ent, ".          ", 11U) == 0) ||
+                (memcmp(ent, "..         ", 11U) == 0)) {
+                continue;
+            }
+            *out_empty = false;
+            return true;
+        }
+        sec_idx += 1UL;
+        if (sec_idx >= (uint32_t)vol->bpb.sectors_per_cluster) {
+            sec_idx = 0UL;
+            if (!remote_fat_next_cluster(cli, vol, cur_cluster, &cur_cluster)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* =========================================================================
- * High-Level Client Commands (info, ls, get, cat, dump, write-sector, shell)
+ * High-Level Client Commands (info, ls, get, cat, put, mkdir, rm, dump, write-sector)
  * ========================================================================= */
 
 static int cmd_info(olnk_client_t *cli) {
@@ -1193,30 +1490,49 @@ static int cmd_ls(olnk_client_t *cli, uint8_t unit, const char *subdir) {
     return scan_dir_entries(cli, &vol, 0U, NULL, NULL) ? 0 : 1;
 }
 
-static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, const char *out_path) {
+typedef bool (*fat_get_write_fn)(const uint8_t *src, size_t len, void *ud);
+
+static bool fat_get_fp_writer(const uint8_t *src, size_t len, void *ud) {
+    FILE *fp = (FILE *)ud;
+    return fwrite(src, 1U, len, fp) == len;
+}
+
+typedef struct {
+    uint8_t *dst;
+    uint32_t cap;
+    uint32_t pos;
+} fat_mem_writer_t;
+
+static bool fat_get_mem_writer(const uint8_t *src, size_t len, void *ud) {
+    fat_mem_writer_t *mw = (fat_mem_writer_t *)ud;
+    if ((mw->pos + (uint32_t)len) > mw->cap) {
+        return false;
+    }
+    memcpy(&mw->dst[mw->pos], src, len);
+    mw->pos += (uint32_t)len;
+    return true;
+}
+
+static bool fat_get_impl(
+    olnk_client_t *cli,
+    uint8_t unit,
+    const char *remote_path,
+    fat_get_write_fn write_fn,
+    void *ud,
+    uint32_t *out_size
+) {
     static uint8_t cluster_buf[OLNK_MAX_PAYLOAD_SIZE];
     remote_fat_vol_t vol;
     fat_dirent_t ent;
-    FILE *out_fp = stdout;
-    bool close_out = false;
     uint16_t cur_cluster;
     uint32_t remaining;
 
     if (!remote_fat_mount(cli, unit, &vol)) {
-        return 1;
+        return false;
     }
     if (!resolve_fat_path(cli, &vol, remote_path, &ent) || ent.is_dir) {
         fprintf(stderr, "[openlnk] ERROR: File not found: %s\n", remote_path);
-        return 1;
-    }
-
-    if ((out_path != NULL) && (strcmp(out_path, "-") != 0)) {
-        out_fp = fopen(out_path, "wb");
-        if (out_fp == NULL) {
-            fprintf(stderr, "[openlnk] ERROR: Cannot open '%s' for writing\n", out_path);
-            return 1;
-        }
-        close_out = true;
+        return false;
     }
 
     cur_cluster = ent.start_cluster;
@@ -1243,20 +1559,14 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
                 ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
                 fprintf(stderr, "[openlnk] ERROR: Sector read failed at LBA %lu (0x%04X)\n",
                         (unsigned long)lba, (unsigned int)ior.status);
-                if (close_out) {
-                    fclose(out_fp);
-                }
-                return 1;
+                return false;
             }
 
             avail_bytes = (uint32_t)ior.sectors_transferred * (uint32_t)vol.bps;
             to_write = (remaining < avail_bytes) ? remaining : avail_bytes;
-            if (fwrite(cluster_buf, 1U, (size_t)to_write, out_fp) != (size_t)to_write) {
+            if (!write_fn(cluster_buf, (size_t)to_write, ud)) {
                 fprintf(stderr, "[openlnk] ERROR: Local write failed\n");
-                if (close_out) {
-                    fclose(out_fp);
-                }
-                return 1;
+                return false;
             }
             remaining -= to_write;
             lba += (uint32_t)chunk;
@@ -1266,21 +1576,415 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
         if (remaining > 0UL) {
             if (!remote_fat_next_cluster(cli, &vol, cur_cluster, &cur_cluster)) {
                 fprintf(stderr, "[openlnk] ERROR: Failed reading FAT chain\n");
-                if (close_out) {
-                    fclose(out_fp);
-                }
-                return 1;
+                return false;
             }
         }
     }
 
+    if (out_size != NULL) {
+        *out_size = ent.file_size;
+    }
+    return true;
+}
+
+static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, const char *out_path) {
+    FILE *out_fp = stdout;
+    bool close_out = false;
+    uint32_t fsize = 0UL;
+    bool ok;
+
+    if ((out_path != NULL) && (strcmp(out_path, "-") != 0)) {
+        out_fp = fopen(out_path, "wb");
+        if (out_fp == NULL) {
+            fprintf(stderr, "[openlnk] ERROR: Cannot open '%s' for writing\n", out_path);
+            return 1;
+        }
+        close_out = true;
+    }
+
+    ok = fat_get_impl(cli, unit, remote_path, fat_get_fp_writer, out_fp, &fsize);
     if (close_out) {
         fclose(out_fp);
-        fprintf(stderr, "[openlnk] Downloaded %c:\\%s -> %s (%lu bytes)\n",
-                (char)('A' + (char)unit), remote_path, out_path, (unsigned long)ent.file_size);
+        if (ok) {
+            fprintf(stderr, "[openlnk] Downloaded %c:\\%s -> %s (%lu bytes)\n",
+                    (char)('A' + (char)unit), remote_path, out_path, (unsigned long)fsize);
+        }
     } else {
         fflush(out_fp);
     }
+    return ok ? 0 : 1;
+}
+
+static bool fat_get_bytes(
+    olnk_client_t *cli,
+    uint8_t unit,
+    const char *remote_path,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_size
+) {
+    fat_mem_writer_t mw;
+    mw.dst = out_buf;
+    mw.cap = out_cap;
+    mw.pos = 0UL;
+    if (!fat_get_impl(cli, unit, remote_path, fat_get_mem_writer, &mw, out_size)) {
+        return false;
+    }
+    return true;
+}
+
+typedef bool (*fat_put_read_fn)(uint8_t *dst, size_t len, void *ud);
+
+static bool fat_put_fp_reader(uint8_t *dst, size_t len, void *ud) {
+    FILE *fp = (FILE *)ud;
+    return fread(dst, 1U, len, fp) == len;
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint32_t size;
+    uint32_t pos;
+} fat_mem_reader_t;
+
+static bool fat_put_mem_reader(uint8_t *dst, size_t len, void *ud) {
+    fat_mem_reader_t *mr = (fat_mem_reader_t *)ud;
+    if ((mr->pos + (uint32_t)len) > mr->size) {
+        return false;
+    }
+    memcpy(dst, &mr->src[mr->pos], len);
+    mr->pos += (uint32_t)len;
+    return true;
+}
+
+static bool fat_put_impl(
+    olnk_client_t *cli,
+    uint8_t unit,
+    fat_put_read_fn read_fn,
+    void *ud,
+    uint32_t file_size,
+    const char *remote_path
+) {
+    static uint8_t io_buf[OLNK_MAX_PAYLOAD_SIZE];
+    remote_fat_vol_t vol;
+    uint16_t parent_cluster = 0U;
+    uint8_t pat83[11];
+    char leaf_name[16];
+    fat_dirent_t existing;
+    uint32_t slot_lba = 0UL;
+    uint16_t slot_off = 0U;
+    uint16_t first_cluster = 0U;
+    uint16_t prev_cluster = 0U;
+    uint32_t remaining = file_size;
+    uint16_t max_secs;
+    uint8_t ent32[32];
+    uint16_t dtime = 0U;
+    uint16_t ddate = 0U;
+
+    if (!remote_fat_mount(cli, unit, &vol)) {
+        return false;
+    }
+    if (!resolve_parent_dir(cli, &vol, remote_path, &parent_cluster, pat83, leaf_name)) {
+        fprintf(stderr, "[openlnk] ERROR: Invalid remote path: %s\n", remote_path);
+        return false;
+    }
+
+    if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &existing)) {
+        return false;
+    }
+    if (existing.found) {
+        if (existing.is_dir) {
+            fprintf(stderr, "[openlnk] ERROR: Cannot overwrite directory: %s\n", remote_path);
+            return false;
+        }
+        if (existing.start_cluster >= 2U) {
+            if (!remote_fat_free_chain(cli, &vol, existing.start_cluster)) {
+                return false;
+            }
+        }
+        slot_lba = existing.entry_lba;
+        slot_off = existing.entry_off;
+    } else {
+        if (!fat_find_free_dirent_slot(cli, &vol, parent_cluster, &slot_lba, &slot_off)) {
+            return false;
+        }
+    }
+
+    max_secs = (uint16_t)(sizeof(io_buf) / (size_t)vol.bps);
+    if (max_secs == 0U) {
+        max_secs = 1U;
+    }
+
+    while (remaining > 0UL) {
+        uint16_t cur_cluster = 0U;
+        uint16_t hint = (prev_cluster >= 2U) ? (uint16_t)(prev_cluster + 1U) : 2U;
+        uint32_t lba;
+        uint16_t secs_left;
+
+        if (!remote_fat_alloc_cluster(cli, &vol, hint, &cur_cluster)) {
+            if (first_cluster >= 2U) {
+                (void)remote_fat_free_chain(cli, &vol, first_cluster);
+            }
+            return false;
+        }
+        if (first_cluster == 0U) {
+            first_cluster = cur_cluster;
+        }
+        if (prev_cluster != 0U) {
+            if (!remote_fat_set_cluster(cli, &vol, prev_cluster, cur_cluster)) {
+                (void)remote_fat_free_chain(cli, &vol, first_cluster);
+                return false;
+            }
+        }
+
+        lba = vol.data_start_lba +
+              ((uint32_t)(cur_cluster - 2U) * (uint32_t)vol.bpb.sectors_per_cluster);
+        secs_left = (uint16_t)vol.bpb.sectors_per_cluster;
+
+        while (secs_left > 0U) {
+            uint16_t chunk = (secs_left > max_secs) ? max_secs : secs_left;
+            uint32_t chunk_bytes = (uint32_t)chunk * (uint32_t)vol.bps;
+            uint32_t to_read = (remaining < chunk_bytes) ? remaining : chunk_bytes;
+            olnk_sector_io_resp_t ior;
+
+            memset(io_buf, 0, (size_t)chunk_bytes);
+            if (to_read > 0UL) {
+                if (!read_fn(io_buf, (size_t)to_read, ud)) {
+                    fprintf(stderr, "[openlnk] ERROR: Local read failed\n");
+                    (void)remote_fat_free_chain(cli, &vol, first_cluster);
+                    return false;
+                }
+                remaining -= to_read;
+            }
+            if ((olnk_client_write_sectors(
+                     cli, vol.unit, vol.bpb.media_descriptor,
+                     lba, chunk, vol.bps, io_buf, false, &ior) != OLNK_OK) ||
+                ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+                fprintf(stderr, "[openlnk] ERROR: Sector write failed at LBA %lu (0x%04X)\n",
+                        (unsigned long)lba, (unsigned int)ior.status);
+                (void)remote_fat_free_chain(cli, &vol, first_cluster);
+                return false;
+            }
+            lba += (uint32_t)chunk;
+            secs_left = (uint16_t)(secs_left - chunk);
+        }
+
+        prev_cluster = cur_cluster;
+    }
+
+    memset(ent32, 0, sizeof(ent32));
+    memcpy(&ent32[0], pat83, 11U);
+    ent32[11] = 0x20U; /* Archive */
+    fat_encode_now(&dtime, &ddate);
+    olnk_write_u16_le(&ent32[22], dtime);
+    olnk_write_u16_le(&ent32[24], ddate);
+    olnk_write_u16_le(&ent32[26], first_cluster);
+    olnk_write_u32_le(&ent32[28], file_size);
+
+    if (!fat_write_dirent(cli, &vol, slot_lba, slot_off, ent32)) {
+        if (first_cluster >= 2U) {
+            (void)remote_fat_free_chain(cli, &vol, first_cluster);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool fat_put_bytes(
+    olnk_client_t *cli,
+    uint8_t unit,
+    const uint8_t *data,
+    uint32_t size,
+    const char *remote_path
+) {
+    fat_mem_reader_t mr;
+    mr.src = data;
+    mr.size = size;
+    mr.pos = 0UL;
+    return fat_put_impl(cli, unit, fat_put_mem_reader, &mr, size, remote_path);
+}
+
+static int cmd_put(
+    olnk_client_t *cli,
+    uint8_t unit,
+    const char *local_path,
+    const char *remote_path
+) {
+    FILE *fp;
+    long sz;
+    const char *target = remote_path;
+    bool ok;
+
+    if ((target == NULL) || (target[0] == '\0')) {
+        const char *p = local_path;
+        target = local_path;
+        while (*p != '\0') {
+            if ((*p == '/') || (*p == '\\')) {
+                target = p + 1;
+            }
+            ++p;
+        }
+    }
+
+    fp = fopen(local_path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr, "[openlnk] ERROR: Cannot open '%s' for reading\n", local_path);
+        return 1;
+    }
+    if ((fseek(fp, 0L, SEEK_END) != 0) || ((sz = ftell(fp)) < 0L)) {
+        fclose(fp);
+        fprintf(stderr, "[openlnk] ERROR: Cannot determine size of '%s'\n", local_path);
+        return 1;
+    }
+    rewind(fp);
+
+    ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target);
+    fclose(fp);
+    if (ok) {
+        fprintf(stderr, "[openlnk] Uploaded %s -> %c:\\%s (%ld bytes)\n",
+                local_path, (char)('A' + (char)unit), target, sz);
+    }
+    return ok ? 0 : 1;
+}
+
+static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
+    static uint8_t dir_sec[OLNK_SECTOR_SIZE];
+    remote_fat_vol_t vol;
+    uint16_t parent_cluster = 0U;
+    uint8_t pat83[11];
+    char leaf_name[16];
+    fat_dirent_t existing;
+    uint32_t slot_lba = 0UL;
+    uint16_t slot_off = 0U;
+    uint16_t dir_cluster = 0U;
+    uint16_t dtime = 0U;
+    uint16_t ddate = 0U;
+    uint8_t ent32[32];
+    uint32_t dir_lba;
+    olnk_sector_io_resp_t ior;
+
+    if (!remote_fat_mount(cli, unit, &vol)) {
+        return 1;
+    }
+    if (!resolve_parent_dir(cli, &vol, remote_path, &parent_cluster, pat83, leaf_name)) {
+        fprintf(stderr, "[openlnk] ERROR: Invalid directory path: %s\n", remote_path);
+        return 1;
+    }
+    if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &existing)) {
+        return 1;
+    }
+    if (existing.found) {
+        fprintf(stderr, "[openlnk] ERROR: Already exists: %s\n", remote_path);
+        return 1;
+    }
+    if (!fat_find_free_dirent_slot(cli, &vol, parent_cluster, &slot_lba, &slot_off)) {
+        return 1;
+    }
+    if (!remote_fat_alloc_cluster(cli, &vol, 2U, &dir_cluster)) {
+        return 1;
+    }
+    if (!fat_zero_cluster(cli, &vol, dir_cluster)) {
+        (void)remote_fat_set_cluster(cli, &vol, dir_cluster, 0U);
+        return 1;
+    }
+
+    fat_encode_now(&dtime, &ddate);
+    memset(dir_sec, 0, sizeof(dir_sec));
+
+    /* '.' entry */
+    memcpy(&dir_sec[0], ".          ", 11U);
+    dir_sec[11] = 0x10U;
+    olnk_write_u16_le(&dir_sec[22], dtime);
+    olnk_write_u16_le(&dir_sec[24], ddate);
+    olnk_write_u16_le(&dir_sec[26], dir_cluster);
+
+    /* '..' entry */
+    memcpy(&dir_sec[32], "..         ", 11U);
+    dir_sec[43] = 0x10U;
+    olnk_write_u16_le(&dir_sec[54], dtime);
+    olnk_write_u16_le(&dir_sec[56], ddate);
+    olnk_write_u16_le(&dir_sec[58], parent_cluster);
+
+    dir_lba = vol.data_start_lba +
+              ((uint32_t)(dir_cluster - 2U) * (uint32_t)vol.bpb.sectors_per_cluster);
+    if ((olnk_client_write_sectors(
+             cli, vol.unit, vol.bpb.media_descriptor,
+             dir_lba, 1U, vol.bps, dir_sec, false, &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        (void)remote_fat_set_cluster(cli, &vol, dir_cluster, 0U);
+        return 1;
+    }
+
+    memset(ent32, 0, sizeof(ent32));
+    memcpy(&ent32[0], pat83, 11U);
+    ent32[11] = 0x10U;
+    olnk_write_u16_le(&ent32[22], dtime);
+    olnk_write_u16_le(&ent32[24], ddate);
+    olnk_write_u16_le(&ent32[26], dir_cluster);
+    olnk_write_u32_le(&ent32[28], 0UL);
+
+    if (!fat_write_dirent(cli, &vol, slot_lba, slot_off, ent32)) {
+        (void)remote_fat_set_cluster(cli, &vol, dir_cluster, 0U);
+        return 1;
+    }
+
+    fprintf(stderr, "[openlnk] Created directory %c:\\%s\n",
+            (char)('A' + (char)unit), remote_path);
+    return 0;
+}
+
+static int cmd_rm(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
+    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    remote_fat_vol_t vol;
+    uint16_t parent_cluster = 0U;
+    uint8_t pat83[11];
+    char leaf_name[16];
+    fat_dirent_t ent;
+    olnk_sector_io_resp_t ior;
+
+    if (!remote_fat_mount(cli, unit, &vol)) {
+        return 1;
+    }
+    if (!resolve_parent_dir(cli, &vol, remote_path, &parent_cluster, pat83, leaf_name)) {
+        fprintf(stderr, "[openlnk] ERROR: Invalid remote path: %s\n", remote_path);
+        return 1;
+    }
+    if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &ent) || (!ent.found)) {
+        fprintf(stderr, "[openlnk] ERROR: Not found: %s\n", remote_path);
+        return 1;
+    }
+    if (ent.is_dir) {
+        bool is_empty = false;
+        if (!fat_is_dir_empty(cli, &vol, ent.start_cluster, &is_empty)) {
+            return 1;
+        }
+        if (!is_empty) {
+            fprintf(stderr, "[openlnk] ERROR: Directory not empty: %s\n", remote_path);
+            return 1;
+        }
+    }
+
+    if ((olnk_client_read_sectors(
+             cli, vol.unit, vol.bpb.media_descriptor,
+             ent.entry_lba, 1U, vol.bps, sec_buf, (uint32_t)sizeof(sec_buf), &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        return 1;
+    }
+    sec_buf[ent.entry_off] = 0xE5U;
+    if ((olnk_client_write_sectors(
+             cli, vol.unit, vol.bpb.media_descriptor,
+             ent.entry_lba, 1U, vol.bps, sec_buf, false, &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
+        return 1;
+    }
+
+    if (ent.start_cluster >= 2U) {
+        if (!remote_fat_free_chain(cli, &vol, ent.start_cluster)) {
+            return 1;
+        }
+    }
+
+    fprintf(stderr, "[openlnk] Removed %c:\\%s\n",
+            (char)('A' + (char)unit), remote_path);
     return 0;
 }
 
@@ -1401,6 +2105,178 @@ static int cmd_write_sector(
     return ((ior.status & OLNK_DOS_STATUS_ERROR) == 0U) ? 0 : 1;
 }
 
+static int run_self_test(void) {
+    static uint8_t disk_img[OLNK_SECTOR_SIZE * 64U];
+    static uint8_t wr_20k[OLNK_SECTOR_SIZE * 40U];
+    static uint8_t rd_20k[OLNK_SECTOR_SIZE * 40U];
+    static uint8_t fat_tx[1500];
+    static uint8_t fat_rx[1500];
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static cli_loopback_t lb;
+
+    olnk_mem_drive_t drv;
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_session_sync_resp_t sresp;
+    olnk_map_config_resp_t mresp;
+    olnk_get_drive_info_resp_t iresp;
+    olnk_media_check_resp_t mcresp;
+    olnk_build_bpb_resp_t bresp;
+    olnk_sector_io_resp_t ior;
+    olnk_generic_ioctl_mid_t mid;
+    remote_fat_vol_t vol;
+    fat_dirent_t ent;
+    uint32_t rx_size = 0UL;
+    uint16_t dos_st = 0U;
+    size_t i;
+
+    memset(&lb, 0, sizeof(lb));
+    memset(disk_img, 0, sizeof(disk_img));
+    olnk_fat_build_synthetic_vbr(disk_img, 64UL, 0xF8U, "OPENLNK_CLI", 0x20261127UL);
+    olnk_mem_drive_init(&drv, disk_img, 64UL);
+
+    lb.srv = &srv;
+    lb.cli_baud = 9600UL;
+    lb.srv_baud = 9600UL;
+
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = cli_st_srv_write;
+    srv_tr.set_baud = cli_st_srv_set_baud;
+    srv_tr.user_data = &lb;
+
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = cli_st_cli_read;
+    cli_tr.write = cli_st_cli_write;
+    cli_tr.set_baud = cli_st_cli_set_baud;
+    cli_tr.user_data = &lb;
+
+    if ((olnk_server_init(&srv, srv_tr, olnk_mem_drive_ops(&drv)) != OLNK_OK) ||
+        (olnk_client_init(&cli, cli_tr) != OLNK_OK)) {
+        return 1;
+    }
+
+    if ((olnk_client_connect(&cli, 2U) != OLNK_OK) ||
+        (lb.cli_baud != 115200UL) || (lb.srv_baud != 115200UL)) {
+        fprintf(stderr, "openlnk self-test FAIL: connect/baud\n");
+        return 2;
+    }
+    if ((olnk_client_session_sync(&cli, false, &sresp) != OLNK_OK) ||
+        (sresp.ready_flag != 1U) || (sresp.max_block_size != 8192U)) {
+        fprintf(stderr, "openlnk self-test FAIL: session_sync\n");
+        return 3;
+    }
+    if ((olnk_client_map_config(&cli, 8U, 3U, &mresp) != OLNK_OK) ||
+        (mresp.server_drive_count != 1U) || (mresp.drive_map_resp[0] != 0U)) {
+        fprintf(stderr, "openlnk self-test FAIL: map_config\n");
+        return 4;
+    }
+    if ((olnk_client_get_drive_info(&cli, 0U, &iresp) != OLNK_OK) ||
+        (strcmp(iresp.volume_label, "OPENLNK_CLI") != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: get_drive_info\n");
+        return 5;
+    }
+    if ((olnk_client_media_check(&cli, 0U, 0xF8U, &mcresp) != OLNK_OK) ||
+        ((mcresp.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
+        (mcresp.media_status != OLNK_MEDIA_UNCHANGED)) {
+        fprintf(stderr, "openlnk self-test FAIL: media_check\n");
+        return 6;
+    }
+    if ((olnk_client_build_bpb(&cli, 0U, 0xF8U, &bresp) != OLNK_OK) ||
+        (!bresp.has_bpb) || (bresp.bpb.bytes_per_sector != 512U) ||
+        (bresp.bpb.total_sectors_16 != 64U)) {
+        fprintf(stderr, "openlnk self-test FAIL: build_bpb\n");
+        return 7;
+    }
+    if ((olnk_client_get_media_id(&cli, 0U, &dos_st, &mid) != OLNK_OK) ||
+        ((dos_st & OLNK_DOS_STATUS_ERROR) != 0U) ||
+        (mid.serial_number != 0x20261127UL)) {
+        fprintf(stderr, "openlnk self-test FAIL: generic_ioctl get_mid\n");
+        return 8;
+    }
+
+    for (i = 0U; i < sizeof(wr_20k); ++i) {
+        wr_20k[i] = (uint8_t)((i * 53U + 17U) & 0xFFU);
+    }
+    if ((olnk_client_write_sectors(&cli, 0U, 0xF8U, 10UL, 40U, 512U, wr_20k, true, &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
+        (ior.sectors_transferred != 40U)) {
+        fprintf(stderr, "openlnk self-test FAIL: 20 KiB write_verify\n");
+        return 9;
+    }
+    if ((olnk_client_read_sectors(&cli, 0U, 0xF8U, 10UL, 40U, 512U, rd_20k, (uint32_t)sizeof(rd_20k), &ior) != OLNK_OK) ||
+        ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
+        (ior.sectors_transferred != 40U) ||
+        (memcmp(wr_20k, rd_20k, sizeof(wr_20k)) != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: 20 KiB read_sectors\n");
+        return 10;
+    }
+    if (olnk_client_keepalive(&cli) != OLNK_OK) {
+        fprintf(stderr, "openlnk self-test FAIL: keepalive\n");
+        return 11;
+    }
+
+    /* Re-format synthetic FAT12 disk (VBR + reserved FAT[0..1] in both FATs) */
+    memset(disk_img, 0, sizeof(disk_img));
+    olnk_fat_build_synthetic_vbr(disk_img, 64UL, 0xF8U, "OPENLNK_CLI", 0x20261127UL);
+    /* FAT1 starts at LBA 1, FAT2 starts at LBA 10 (sectors_per_fat = 9) */
+    disk_img[OLNK_SECTOR_SIZE * 1U + 0U] = 0xF8U;
+    disk_img[OLNK_SECTOR_SIZE * 1U + 1U] = 0xFFU;
+    disk_img[OLNK_SECTOR_SIZE * 1U + 2U] = 0xFFU;
+    disk_img[OLNK_SECTOR_SIZE * 10U + 0U] = 0xF8U;
+    disk_img[OLNK_SECTOR_SIZE * 10U + 1U] = 0xFFU;
+    disk_img[OLNK_SECTOR_SIZE * 10U + 2U] = 0xFFU;
+    olnk_mem_drive_init(&drv, disk_img, 64UL);
+
+    if (cmd_mkdir(&cli, 0U, "SUBDIR") != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: mkdir SUBDIR\n");
+        return 12;
+    }
+    for (i = 0U; i < sizeof(fat_tx); ++i) {
+        fat_tx[i] = (uint8_t)((i * 37U + 91U) & 0xFFU);
+    }
+    if (!fat_put_bytes(&cli, 0U, fat_tx, (uint32_t)sizeof(fat_tx), "SUBDIR/TEST.BIN")) {
+        fprintf(stderr, "openlnk self-test FAIL: put SUBDIR/TEST.BIN\n");
+        return 13;
+    }
+    if (cmd_ls(&cli, 0U, "SUBDIR") != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: ls SUBDIR\n");
+        return 14;
+    }
+    memset(fat_rx, 0, sizeof(fat_rx));
+    if (!fat_get_bytes(&cli, 0U, "SUBDIR/TEST.BIN", fat_rx, (uint32_t)sizeof(fat_rx), &rx_size) ||
+        (rx_size != (uint32_t)sizeof(fat_tx)) ||
+        (memcmp(fat_tx, fat_rx, sizeof(fat_tx)) != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: get SUBDIR/TEST.BIN byte-exact\n");
+        return 15;
+    }
+    if (cmd_rm(&cli, 0U, "SUBDIR/TEST.BIN") != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: rm SUBDIR/TEST.BIN\n");
+        return 16;
+    }
+    if (!remote_fat_mount(&cli, 0U, &vol) ||
+        resolve_fat_path(&cli, &vol, "SUBDIR/TEST.BIN", &ent)) {
+        fprintf(stderr, "openlnk self-test FAIL: deleted file still present\n");
+        return 17;
+    }
+    if (cmd_rm(&cli, 0U, "SUBDIR") != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: rm SUBDIR\n");
+        return 18;
+    }
+
+    printf(
+        "openlnk self-test PASSED (baud=%lu, rpcs=%lu, rd_sec=%lu, wr_sec=%lu, ka=%lu)\n",
+        (unsigned long)lb.cli_baud,
+        (unsigned long)cli.rpc_count,
+        (unsigned long)cli.sectors_read_total,
+        (unsigned long)cli.sectors_written_total,
+        (unsigned long)cli.link.keepalives_ok
+    );
+    return 0;
+}
+
+#if !defined(_WIN32)
+
 static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
     char line[256];
     uint8_t cur_unit = default_unit;
@@ -1473,7 +2349,7 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
             if ((strcmp(cmd, "quit") == 0) || (strcmp(cmd, "exit") == 0)) {
                 break;
             } else if (strcmp(cmd, "help") == 0) {
-                printf("Commands: info | unit <L|N> | ls [dir] | cat <file> | get <file> <out> | dump <out> [count] | ping | quit\n");
+                printf("Commands: info | unit <L|N> | ls [dir] | cat <file> | get <file> <out> | put <local> [remote] | mkdir <dir> | rm <path> | dump <out> [count] | ping | quit\n");
             } else if (strcmp(cmd, "info") == 0) {
                 (void)cmd_info(cli);
             } else if (strcmp(cmd, "unit") == 0) {
@@ -1497,6 +2373,24 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
                     (void)cmd_get(cli, cur_unit, arg1, arg2);
                 } else {
                     printf("Usage: get <remote_path> <local_file>\n");
+                }
+            } else if (strcmp(cmd, "put") == 0) {
+                if (arg1 != NULL) {
+                    (void)cmd_put(cli, cur_unit, arg1, arg2);
+                } else {
+                    printf("Usage: put <local_file> [remote_path]\n");
+                }
+            } else if (strcmp(cmd, "mkdir") == 0) {
+                if (arg1 != NULL) {
+                    (void)cmd_mkdir(cli, cur_unit, arg1);
+                } else {
+                    printf("Usage: mkdir <remote_path>\n");
+                }
+            } else if (strcmp(cmd, "rm") == 0) {
+                if (arg1 != NULL) {
+                    (void)cmd_rm(cli, cur_unit, arg1);
+                } else {
+                    printf("Usage: rm <remote_path>\n");
                 }
             } else if (strcmp(cmd, "dump") == 0) {
                 if (arg1 != NULL) {
@@ -1543,6 +2437,9 @@ static void print_usage(void) {
     printf("  ls [subdir]                              List remote FAT12/FAT16 directory\n");
     printf("  cat <remote_path>                        Print remote file to stdout\n");
     printf("  get <remote_path> -o <local_file>        Download file from remote FAT12/FAT16 drive\n");
+    printf("  put <local_file> [remote_path]           Upload file to remote FAT12/FAT16 drive\n");
+    printf("  mkdir <remote_path>                      Create directory on remote FAT12/FAT16 drive\n");
+    printf("  rm <remote_path>                         Remove file or empty directory on remote drive\n");
     printf("  dump -o <out.img> [--start L] [--count N] Dump raw partition sectors to image file\n");
     printf("  write-sector --lba <L> --in <file> [--verify] Write sector(s) to remote drive\n");
     printf("  shell                                    Interactive session with automatic keepalives\n");
@@ -1562,6 +2459,7 @@ int main(int argc, char **argv) {
     uint8_t target_unit = 0U;
     const char *command = NULL;
     const char *cmd_arg = NULL;
+    const char *cmd_arg2 = NULL;
     const char *out_path = NULL;
     const char *in_path = NULL;
     uint32_t start_lba = 0UL;
@@ -1629,6 +2527,8 @@ int main(int argc, char **argv) {
             command = argv[i];
         } else if (cmd_arg == NULL) {
             cmd_arg = argv[i];
+        } else if (cmd_arg2 == NULL) {
+            cmd_arg2 = argv[i];
         } else {
             fprintf(stderr, "[openlnk] ERROR: Unexpected extra argument '%s'\n", argv[i]);
             return 2;
@@ -1722,6 +2622,29 @@ int main(int argc, char **argv) {
                 rc = 2;
             } else {
                 rc = cmd_get(&cli, target_unit, cmd_arg, (out_path != NULL) ? out_path : "-");
+            }
+        } else if (strcmp(command, "put") == 0) {
+            const char *local_src = (in_path != NULL) ? in_path : cmd_arg;
+            const char *remote_dst = (in_path != NULL) ? cmd_arg : ((out_path != NULL) ? out_path : cmd_arg2);
+            if (local_src == NULL) {
+                fprintf(stderr, "[openlnk] ERROR: put requires <local_file> [remote_path]\n");
+                rc = 2;
+            } else {
+                rc = cmd_put(&cli, target_unit, local_src, remote_dst);
+            }
+        } else if (strcmp(command, "mkdir") == 0) {
+            if (cmd_arg == NULL) {
+                fprintf(stderr, "[openlnk] ERROR: mkdir requires <remote_path>\n");
+                rc = 2;
+            } else {
+                rc = cmd_mkdir(&cli, target_unit, cmd_arg);
+            }
+        } else if (strcmp(command, "rm") == 0) {
+            if (cmd_arg == NULL) {
+                fprintf(stderr, "[openlnk] ERROR: rm requires <remote_path>\n");
+                rc = 2;
+            } else {
+                rc = cmd_rm(&cli, target_unit, cmd_arg);
             }
         } else if (strcmp(command, "dump") == 0) {
             if (out_path == NULL) {
