@@ -1477,6 +1477,316 @@ static void test_rcopy_loopback_phase1_to_phase3(void) {
     EXPECT_EQ_U32(target.baud_history[2], 2400UL);
 }
 
+/* =========================================================================
+ * Test 10: LPT / BIOS Printer Redirection (0x0A..0x15, 0x19..0x1B)
+ * ========================================================================= */
+
+typedef struct {
+    bool present[OLNK_MAX_LPTS];
+    uint8_t buf[OLNK_MAX_LPTS][128];
+    uint16_t len[OLNK_MAX_LPTS];
+    uint32_t open_count[OLNK_MAX_LPTS];
+    uint32_t close_count[OLNK_MAX_LPTS];
+    uint32_t flush_count[OLNK_MAX_LPTS];
+    uint32_t status_count[OLNK_MAX_LPTS];
+    uint32_t bios_init_count[OLNK_MAX_LPTS];
+} mock_printer_t;
+
+static bool mock_prn_is_present(uint8_t lpt_index, void *ud) {
+    const mock_printer_t *mp = (const mock_printer_t *)ud;
+    return (mp != NULL) && (lpt_index < OLNK_MAX_LPTS) && mp->present[lpt_index];
+}
+
+static uint16_t mock_prn_write(
+    uint8_t lpt_index,
+    const uint8_t *data,
+    uint16_t len,
+    uint16_t *out_written,
+    void *ud
+) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    uint16_t space;
+    uint16_t take;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        *out_written = 0U;
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    space = (uint16_t)(sizeof(mp->buf[lpt_index]) - mp->len[lpt_index]);
+    take = (len < space) ? len : space;
+    if (take > 0U) {
+        memcpy(&mp->buf[lpt_index][mp->len[lpt_index]], data, (size_t)take);
+        mp->len[lpt_index] = (uint16_t)(mp->len[lpt_index] + take);
+    }
+    *out_written = take;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_prn_get_status(uint8_t lpt_index, uint8_t *out_bios_status, void *ud) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    mp->status_count[lpt_index] += 1U;
+    if (out_bios_status != NULL) {
+        *out_bios_status = 0x90U;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_prn_open(uint8_t lpt_index, void *ud) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    mp->open_count[lpt_index] += 1U;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_prn_close(uint8_t lpt_index, void *ud) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    mp->close_count[lpt_index] += 1U;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_prn_flush(uint8_t lpt_index, void *ud) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    mp->flush_count[lpt_index] += 1U;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_prn_bios_init(uint8_t lpt_index, uint8_t *out_bios_status, void *ud) {
+    mock_printer_t *mp = (mock_printer_t *)ud;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !mp->present[lpt_index]) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    mp->bios_init_count[lpt_index] += 1U;
+    if (out_bios_status != NULL) {
+        *out_bios_status = 0x90U;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static void test_lpt_printer_redirection(void) {
+    static lb_bus_t bus;
+    static olnk_ctx_t cli;
+    static olnk_server_t srv;
+    static olnk_mem_drive_t drv;
+    static uint8_t disk_buf[OLNK_SECTOR_SIZE * 16U];
+    static mock_printer_t mp;
+    olnk_printer_t prn;
+    uint8_t msg[256];
+    size_t msg_len = 0U;
+    uint16_t rx_len = 0U;
+    bool more = false;
+
+    memset(disk_buf, 0, sizeof(disk_buf));
+    olnk_fat_build_synthetic_vbr(disk_buf, 16UL, 0xF0U, "LPT_TEST", 0x12345678UL);
+    olnk_mem_drive_init(&drv, disk_buf, 16UL);
+    lb_setup(&bus, &srv, &cli, olnk_mem_drive_ops(&drv));
+    EXPECT_EQ_U32(olnk_link_connect_client(&cli), OLNK_OK);
+
+    /* 1. Unconfigured printer preserves OLNK_MAP_NONE and returns UNKNOWN_UNIT / 0x29 */
+    {
+        olnk_map_config_req_t mreq;
+        olnk_map_config_resp_t mresp;
+        uint8_t bios_req[2] = { (uint8_t)OLNK_OP_BIOS_PRN_STATUS, 0U };
+
+        memset(&mreq, 0, sizeof(mreq));
+        mreq.opcode = OLNK_OP_MAP_CONFIG;
+        mreq.client_proto_ver = OLNK_MAP_PROTO_VER;
+        mreq.client_dos_minor = 22U;
+        mreq.client_dos_major = 6U;
+        mreq.max_client_drives = 1U;
+        mreq.lpt_map_req[0] = 0U;
+        mreq.lpt_map_req[1] = OLNK_MAP_AUTO;
+        mreq.lpt_map_req[2] = OLNK_MAP_NONE;
+        mreq.drive_map_req[0] = OLNK_MAP_AUTO;
+
+        (void)olnk_encode_map_config_req(&mreq, msg, sizeof(msg), &msg_len);
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, msg, (uint16_t)msg_len, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_decode_map_config_resp(msg, rx_len, &mresp), OLNK_OK);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[0], OLNK_MAP_NONE);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[1], OLNK_MAP_NONE);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[2], OLNK_MAP_NONE);
+
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, bios_req, 2U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(rx_len, 1U);
+        EXPECT_EQ_U32(msg[0], 0x29U);
+    }
+
+    /* 2. Configure LPT1 (idx 0) and LPT3 (idx 2); leave LPT2 (idx 1) absent */
+    memset(&mp, 0, sizeof(mp));
+    mp.present[0] = true;
+    mp.present[2] = true;
+    memset(&prn, 0, sizeof(prn));
+    prn.is_present = mock_prn_is_present;
+    prn.write = mock_prn_write;
+    prn.get_status = mock_prn_get_status;
+    prn.open = mock_prn_open;
+    prn.close = mock_prn_close;
+    prn.flush = mock_prn_flush;
+    prn.bios_init = mock_prn_bios_init;
+    prn.user_data = &mp;
+    olnk_server_set_printer(&srv, prn);
+
+    /* 3. Verify MAP_CONFIG maps explicit & AUTO LPT ports */
+    {
+        olnk_map_config_req_t mreq;
+        olnk_map_config_resp_t mresp;
+        memset(&mreq, 0, sizeof(mreq));
+        mreq.opcode = OLNK_OP_MAP_CONFIG;
+        mreq.client_proto_ver = OLNK_MAP_PROTO_VER;
+        mreq.client_dos_minor = 22U;
+        mreq.client_dos_major = 6U;
+        mreq.max_client_drives = 1U;
+        mreq.lpt_map_req[0] = 0U;
+        mreq.lpt_map_req[1] = 1U;
+        mreq.lpt_map_req[2] = OLNK_MAP_AUTO;
+        mreq.drive_map_req[0] = OLNK_MAP_AUTO;
+
+        (void)olnk_encode_map_config_req(&mreq, msg, sizeof(msg), &msg_len);
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, msg, (uint16_t)msg_len, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_decode_map_config_resp(msg, rx_len, &mresp), OLNK_OK);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[0], 0U);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[1], OLNK_MAP_NONE);
+        EXPECT_EQ_U32(mresp.lpt_map_resp[2], 2U);
+    }
+
+    /* 4. Open / Status / Flush / Close */
+    {
+        static const uint8_t ctrl_ops[4] = {
+            (uint8_t)OLNK_OP_LPT_DEVICE_OPEN,
+            (uint8_t)OLNK_OP_LPT_OUTPUT_STATUS,
+            (uint8_t)OLNK_OP_LPT_OUTPUT_FLUSH,
+            (uint8_t)OLNK_OP_LPT_DEVICE_CLOSE
+        };
+        size_t k;
+        for (k = 0U; k < 4U; ++k) {
+            olnk_unit_ctrl_req_t creq;
+            uint16_t st = 0U;
+            creq.opcode = ctrl_ops[k];
+            creq.unit = 0U;
+            (void)olnk_encode_unit_ctrl_req(&creq, msg, sizeof(msg), &msg_len);
+            EXPECT_EQ_U32(olnk_link_send_frame(&cli, msg, (uint16_t)msg_len, false), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+            EXPECT_EQ_U32(olnk_decode_status_only_resp(msg, rx_len, &st), OLNK_OK);
+            EXPECT_EQ_U32(st, OLNK_DOS_STATUS_DONE);
+        }
+        EXPECT_EQ_U32(mp.open_count[0], 1U);
+        EXPECT_EQ_U32(mp.status_count[0], 1U);
+        EXPECT_EQ_U32(mp.flush_count[0], 1U);
+        EXPECT_EQ_U32(mp.close_count[0], 1U);
+    }
+
+    /* 5. Single-byte inline writes across 0x0A, 0x0B, 0x14, 0x15 */
+    {
+        static const uint8_t wr_ops[4] = {
+            (uint8_t)OLNK_OP_LPT_WRITE,
+            (uint8_t)OLNK_OP_LPT_WRITE_VERIFY,
+            (uint8_t)OLNK_OP_LPT_AUX_WRITE,
+            (uint8_t)OLNK_OP_LPT_OUTPUT_BUSY
+        };
+        size_t k;
+        for (k = 0U; k < 4U; ++k) {
+            olnk_lpt_write_req_t wreq;
+            olnk_lpt_write_resp_t wresp;
+            wreq.opcode = wr_ops[k];
+            wreq.lpt_index = 0U;
+            wreq.byte_count = 1U;
+            wreq.inline_byte = (uint8_t)('A' + k);
+            (void)olnk_encode_lpt_write_req(&wreq, msg, sizeof(msg), &msg_len);
+            EXPECT_EQ_U32(olnk_link_send_frame(&cli, msg, (uint16_t)msg_len, false), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+            EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+            EXPECT_EQ_U32(olnk_decode_lpt_write_resp(msg, rx_len, &wresp), OLNK_OK);
+            EXPECT_EQ_U32(wresp.status, OLNK_DOS_STATUS_DONE);
+            EXPECT_EQ_U32(wresp.bytes_written, 1U);
+        }
+        EXPECT_EQ_U32(mp.len[0], 4U);
+        EXPECT_TRUE(memcmp(mp.buf[0], "ABCD", 4U) == 0);
+    }
+
+    /* 6. Multi-byte fragmented LPT write to LPT3 (index 2) */
+    {
+        olnk_lpt_write_req_t wreq;
+        olnk_lpt_write_resp_t wresp;
+        wreq.opcode = (uint8_t)OLNK_OP_LPT_WRITE;
+        wreq.lpt_index = 2U;
+        wreq.byte_count = 11U;
+        wreq.inline_byte = 0U;
+        (void)olnk_encode_lpt_write_req(&wreq, msg, sizeof(msg), &msg_len);
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, msg, (uint16_t)msg_len, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, (const uint8_t *)"Hello ", 6U, true), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, (const uint8_t *)"World", 5U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_decode_lpt_write_resp(msg, rx_len, &wresp), OLNK_OK);
+        EXPECT_EQ_U32(wresp.status, OLNK_DOS_STATUS_DONE);
+        EXPECT_EQ_U32(wresp.bytes_written, 11U);
+        EXPECT_EQ_U32(mp.len[2], 11U);
+        EXPECT_TRUE(memcmp(mp.buf[2], "Hello World", 11U) == 0);
+    }
+
+    /* 7. BIOS PRN opcodes (0x19 Write, 0x1A Init, 0x1B Status) */
+    {
+        uint8_t init_req[2] = { (uint8_t)OLNK_OP_BIOS_PRN_INIT, 0U };
+        uint8_t stat_req[2] = { (uint8_t)OLNK_OP_BIOS_PRN_STATUS, 0U };
+        uint8_t write_req[3] = { (uint8_t)OLNK_OP_BIOS_PRN_WRITE, 0U, (uint8_t)'!' };
+        uint8_t absent_req[2] = { (uint8_t)OLNK_OP_BIOS_PRN_STATUS, 1U };
+
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, init_req, 2U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(rx_len, 1U);
+        EXPECT_EQ_U32(msg[0], 0x90U);
+        EXPECT_EQ_U32(mp.bios_init_count[0], 1U);
+
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, stat_req, 2U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(rx_len, 1U);
+        EXPECT_EQ_U32(msg[0], 0x90U);
+        EXPECT_EQ_U32(mp.status_count[0], 2U);
+
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, write_req, 3U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(rx_len, 1U);
+        EXPECT_EQ_U32(msg[0], 0x90U);
+        EXPECT_EQ_U32(mp.len[0], 5U);
+        EXPECT_TRUE(memcmp(mp.buf[0], "ABCD!", 5U) == 0);
+
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli, absent_req, 2U, false), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_send_turnaround(&cli), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_recv_frame(&cli, msg, sizeof(msg), &rx_len, &more, 500U), OLNK_OK);
+        EXPECT_EQ_U32(olnk_link_wait_turnaround(&cli, 500U), OLNK_OK);
+        EXPECT_EQ_U32(rx_len, 1U);
+        EXPECT_EQ_U32(msg[0], 0x29U);
+    }
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -1489,6 +1799,7 @@ int main(void) {
     test_serial_burst_wire_timeout_and_resync_recovery();
     test_fxb_codec_and_fixture_parity();
     test_rcopy_loopback_phase1_to_phase3();
+    test_lpt_printer_redirection();
 
     if (g_failures == 0) {
         printf("All libopenlnk C99 MS-DOS 6.22 protocol tests PASSED.\n");

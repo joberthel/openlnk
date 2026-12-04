@@ -64,9 +64,35 @@ typedef void (*olnk_server_event_cb_t)(
     void *user_data
 );
 
+typedef struct olnk_printer {
+    bool (*is_present)(uint8_t lpt_index, void *user_data);
+    uint16_t (*write)(
+        uint8_t lpt_index,
+        const uint8_t *data,
+        uint16_t len,
+        uint16_t *out_written,
+        void *user_data
+    );
+    uint16_t (*get_status)(
+        uint8_t lpt_index,
+        uint8_t *out_bios_status,
+        void *user_data
+    );
+    uint16_t (*open)(uint8_t lpt_index, void *user_data);
+    uint16_t (*close)(uint8_t lpt_index, void *user_data);
+    uint16_t (*flush)(uint8_t lpt_index, void *user_data);
+    uint16_t (*bios_init)(
+        uint8_t lpt_index,
+        uint8_t *out_bios_status,
+        void *user_data
+    );
+    void *user_data;
+} olnk_printer_t;
+
 typedef struct {
     olnk_ctx_t link;
     olnk_storage_ops_t storage;
+    olnk_printer_t printer;
 
     /* Server configuration */
     uint8_t server_flags;
@@ -138,8 +164,11 @@ typedef struct {
     uint16_t write_spill_len;
 
     /* Pending LPT write / Generic IOCTL state */
+    uint8_t lpt_unit;
     uint16_t lpt_bytes_expected;
     uint16_t lpt_bytes_received;
+    uint16_t lpt_bytes_written;
+    uint16_t lpt_error_status;
     uint8_t ioctl_unit;
 
     /* Telemetry counters */
@@ -155,6 +184,14 @@ olnk_status_t olnk_server_init(
     olnk_server_t *srv,
     olnk_transport_t transport,
     olnk_storage_ops_t storage
+);
+
+/**
+ * Configure optional LPT / BIOS printer redirection callbacks (0..OLNK_MAX_LPTS-1).
+ */
+void olnk_server_set_printer(
+    olnk_server_t *srv,
+    olnk_printer_t printer
 );
 
 /**

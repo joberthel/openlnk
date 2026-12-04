@@ -59,6 +59,47 @@ static uint16_t srv_get_drive_info(olnk_server_t *srv, uint8_t unit, olnk_drive_
     return srv->storage.get_drive_info(unit, info, srv->storage.user_data);
 }
 
+#ifndef OLNK_NO_PRINTER
+static bool srv_lpt_is_present(const olnk_server_t *srv, uint8_t lpt_index) {
+    if ((srv == NULL) || (lpt_index >= OLNK_MAX_LPTS)) {
+        return false;
+    }
+    if (srv->printer.is_present == NULL) {
+        return false;
+    }
+    return srv->printer.is_present(lpt_index, srv->printer.user_data);
+}
+
+static uint16_t srv_lpt_write_chunk(
+    olnk_server_t *srv,
+    uint8_t lpt_index,
+    const uint8_t *data,
+    uint16_t len,
+    uint16_t *out_written
+) {
+    uint16_t written = 0U;
+    uint16_t st;
+
+    if (out_written != NULL) {
+        *out_written = 0U;
+    }
+    if (!srv_lpt_is_present(srv, lpt_index) || (srv->printer.write == NULL)) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    if (len == 0U) {
+        return OLNK_DOS_STATUS_DONE;
+    }
+    st = srv->printer.write(lpt_index, data, len, &written, srv->printer.user_data);
+    if (out_written != NULL) {
+        *out_written = written;
+    }
+    if ((st & OLNK_DOS_STATUS_ERROR) != 0U) {
+        return st;
+    }
+    return (st == 0U) ? OLNK_DOS_STATUS_DONE : st;
+}
+#endif /* !OLNK_NO_PRINTER */
+
 /* =========================================================================
  * Phase C Response TX Engine (Zero-Alloc Streaming)
  * ========================================================================= */
@@ -339,6 +380,37 @@ static void handle_map_config(olnk_server_t *srv, const uint8_t *buf, uint16_t l
     for (i = 0U; i < OLNK_MAX_LPTS; ++i) {
         resp.lpt_map_resp[i] = OLNK_MAP_NONE;
     }
+#ifndef OLNK_NO_PRINTER
+    {
+        bool lpt_used[OLNK_MAX_LPTS];
+        memset(lpt_used, 0, sizeof(lpt_used));
+
+        /* Assign explicit LPT mappings first */
+        for (i = 0U; i < OLNK_MAX_LPTS; ++i) {
+            uint8_t wanted = req.lpt_map_req[i];
+            if (wanted == OLNK_MAP_NONE) {
+                resp.lpt_map_resp[i] = OLNK_MAP_NONE;
+            } else if ((wanted < OLNK_MAX_LPTS) && srv_lpt_is_present(srv, wanted)) {
+                resp.lpt_map_resp[i] = wanted;
+                lpt_used[wanted] = true;
+            }
+        }
+
+        /* Auto-assign remaining LPT slots marked 0xFE */
+        for (i = 0U; i < OLNK_MAX_LPTS; ++i) {
+            if (req.lpt_map_req[i] == OLNK_MAP_AUTO) {
+                uint8_t u;
+                for (u = 0U; u < OLNK_MAX_LPTS; ++u) {
+                    if (!lpt_used[u] && srv_lpt_is_present(srv, u)) {
+                        resp.lpt_map_resp[i] = u;
+                        lpt_used[u] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif /* !OLNK_NO_PRINTER */
 
     for (i = 0U; i < OLNK_MAX_DRIVES; ++i) {
         resp.drive_map_resp[i] = OLNK_MAP_AUTO;
@@ -870,6 +942,175 @@ static void handle_generic_ioctl_mid(olnk_server_t *srv, const uint8_t *buf, uin
     srv_queue_single_response(srv, (uint16_t)out_len);
 }
 
+#ifndef OLNK_NO_PRINTER
+static void handle_lpt_write_header(olnk_server_t *srv, const uint8_t *buf, uint16_t len) {
+    olnk_lpt_write_req_t req;
+    olnk_lpt_write_resp_t resp;
+    size_t out_len = 0U;
+
+    if (olnk_decode_lpt_write_req(buf, (size_t)len, &req) != OLNK_OK) {
+        resp.status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_BAD_REQ_LENGTH);
+        resp.bytes_written = 0U;
+        (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+        srv_queue_single_response(srv, (uint16_t)out_len);
+        return;
+    }
+
+    if (req.byte_count > 1U) {
+        srv->lpt_unit = req.lpt_index;
+        srv->lpt_bytes_expected = req.byte_count;
+        srv->lpt_bytes_received = 0U;
+        srv->lpt_bytes_written = 0U;
+        srv->lpt_error_status = (!srv_lpt_is_present(srv, req.lpt_index) || (srv->printer.write == NULL))
+                                    ? OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT)
+                                    : 0U;
+        srv->req_phase = (uint8_t)OLNK_REQ_PHASE_LPT_DATA;
+        srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
+        srv->state_elapsed_ms = 0UL;
+        return;
+    }
+
+    if (req.byte_count == 1U) {
+        uint16_t written = 0U;
+        resp.status = srv_lpt_write_chunk(srv, req.lpt_index, &req.inline_byte, 1U, &written);
+        resp.bytes_written = written;
+    } else {
+        resp.status = srv_lpt_is_present(srv, req.lpt_index)
+                          ? OLNK_DOS_STATUS_DONE
+                          : OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+        resp.bytes_written = 0U;
+    }
+
+    (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+    srv_queue_single_response(srv, (uint16_t)out_len);
+}
+
+static void handle_lpt_data(
+    olnk_server_t *srv,
+    const uint8_t *buf,
+    uint16_t len,
+    bool more_fragments
+) {
+    uint16_t remaining = (srv->lpt_bytes_expected > srv->lpt_bytes_received)
+                             ? (uint16_t)(srv->lpt_bytes_expected - srv->lpt_bytes_received)
+                             : 0U;
+    uint16_t to_write = (len < remaining) ? len : remaining;
+
+    if (len > (uint16_t)(0xFFFFU - srv->lpt_bytes_received)) {
+        srv->lpt_bytes_received = 0xFFFFU;
+    } else {
+        srv->lpt_bytes_received = (uint16_t)(srv->lpt_bytes_received + len);
+    }
+
+    if ((srv->lpt_error_status == 0U) && (to_write > 0U)) {
+        uint16_t chunk_written = 0U;
+        uint16_t st = srv_lpt_write_chunk(srv, srv->lpt_unit, buf, to_write, &chunk_written);
+        srv->lpt_bytes_written = (uint16_t)(srv->lpt_bytes_written + chunk_written);
+        if ((st & OLNK_DOS_STATUS_ERROR) != 0U) {
+            srv->lpt_error_status = st;
+        }
+    }
+
+    if (more_fragments && (srv->lpt_bytes_received < srv->lpt_bytes_expected)) {
+        srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
+        srv->state_elapsed_ms = 0UL;
+        return;
+    }
+
+    {
+        olnk_lpt_write_resp_t resp;
+        size_t out_len = 0U;
+        resp.status = (srv->lpt_error_status != 0U) ? srv->lpt_error_status : OLNK_DOS_STATUS_DONE;
+        resp.bytes_written = srv->lpt_bytes_written;
+        (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+        srv_queue_single_response(srv, (uint16_t)out_len);
+    }
+}
+
+static void handle_lpt_ctrl(olnk_server_t *srv, const uint8_t *buf, uint16_t len) {
+    olnk_unit_ctrl_req_t req;
+    uint16_t st = OLNK_DOS_STATUS_DONE;
+    size_t out_len = 0U;
+
+    if (olnk_decode_unit_ctrl_req(buf, (size_t)len, &req) != OLNK_OK) {
+        st = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_BAD_REQ_LENGTH);
+    } else if (!srv_lpt_is_present(srv, req.unit)) {
+        st = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    } else {
+        switch (req.opcode) {
+            case OLNK_OP_LPT_OUTPUT_STATUS:
+                if (srv->printer.get_status != NULL) {
+                    uint8_t bios_st = 0x90U;
+                    st = srv->printer.get_status(req.unit, &bios_st, srv->printer.user_data);
+                }
+                break;
+            case OLNK_OP_LPT_OUTPUT_FLUSH:
+                if (srv->printer.flush != NULL) {
+                    st = srv->printer.flush(req.unit, srv->printer.user_data);
+                }
+                break;
+            case OLNK_OP_LPT_DEVICE_OPEN:
+                if (srv->printer.open != NULL) {
+                    st = srv->printer.open(req.unit, srv->printer.user_data);
+                }
+                break;
+            case OLNK_OP_LPT_DEVICE_CLOSE:
+                if (srv->printer.close != NULL) {
+                    st = srv->printer.close(req.unit, srv->printer.user_data);
+                }
+                break;
+            default:
+                st = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_COMMAND);
+                break;
+        }
+        if (st == 0U) {
+            st = OLNK_DOS_STATUS_DONE;
+        }
+    }
+
+    (void)olnk_encode_status_only_resp(st, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+    srv_queue_single_response(srv, (uint16_t)out_len);
+}
+
+static void handle_bios_prn(olnk_server_t *srv, const uint8_t *buf, uint16_t len) {
+    uint8_t bios_st = 0x29U; /* Out of paper / I/O error / timeout */
+    uint8_t op = buf[0];
+
+    if (op == (uint8_t)OLNK_OP_BIOS_PRN_WRITE) {
+        if ((len == OLNK_LEN_BIOS_PRN_WRITE_REQ) && srv_lpt_is_present(srv, buf[1])) {
+            uint16_t written = 0U;
+            uint16_t st = srv_lpt_write_chunk(srv, buf[1], &buf[2], 1U, &written);
+            if (((st & OLNK_DOS_STATUS_ERROR) == 0U) && (written == 1U)) {
+                bios_st = 0x90U;
+                if (srv->printer.get_status != NULL) {
+                    uint8_t queried = 0x90U;
+                    uint16_t qst = srv->printer.get_status(buf[1], &queried, srv->printer.user_data);
+                    if ((qst & OLNK_DOS_STATUS_ERROR) == 0U) {
+                        bios_st = queried;
+                    }
+                }
+            }
+        }
+    } else if (len == OLNK_LEN_BIOS_PRN_CTRL_REQ) {
+        if (srv_lpt_is_present(srv, buf[1])) {
+            uint16_t st = OLNK_DOS_STATUS_DONE;
+            uint8_t queried = 0x90U;
+            if ((op == (uint8_t)OLNK_OP_BIOS_PRN_INIT) && (srv->printer.bios_init != NULL)) {
+                st = srv->printer.bios_init(buf[1], &queried, srv->printer.user_data);
+            } else if (srv->printer.get_status != NULL) {
+                st = srv->printer.get_status(buf[1], &queried, srv->printer.user_data);
+            }
+            if ((st & OLNK_DOS_STATUS_ERROR) == 0U) {
+                bios_st = queried;
+            }
+        }
+    }
+
+    srv->tx_ctrl_buf[0] = bios_st;
+    srv_queue_single_response(srv, OLNK_LEN_BIOS_PRN_RESP);
+}
+#endif /* !OLNK_NO_PRINTER */
+
 static void handle_rpc_frame(
     olnk_server_t *srv,
     const uint8_t *buf,
@@ -889,7 +1130,14 @@ static void handle_rpc_frame(
         return;
     }
     if (srv->req_phase == (uint8_t)OLNK_REQ_PHASE_LPT_DATA) {
+#ifndef OLNK_NO_PRINTER
+        handle_lpt_data(srv, buf, len, more_fragments);
+#else
+        if (len > (uint16_t)(0xFFFFU - srv->lpt_bytes_received)) {
+        srv->lpt_bytes_received = 0xFFFFU;
+    } else {
         srv->lpt_bytes_received = (uint16_t)(srv->lpt_bytes_received + len);
+    }
         if (more_fragments && (srv->lpt_bytes_received < srv->lpt_bytes_expected)) {
             srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
             return;
@@ -902,6 +1150,7 @@ static void handle_rpc_frame(
             (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
             srv_queue_single_response(srv, (uint16_t)out_len);
         }
+#endif /* !OLNK_NO_PRINTER */
         return;
     }
 
@@ -985,46 +1234,60 @@ static void handle_rpc_frame(
         case OLNK_OP_LPT_WRITE:
         case OLNK_OP_LPT_WRITE_VERIFY:
         case OLNK_OP_LPT_AUX_WRITE:
-        case OLNK_OP_LPT_OUTPUT_BUSY: {
-            olnk_lpt_write_req_t req;
-            if ((olnk_decode_lpt_write_req(buf, (size_t)len, &req) == OLNK_OK) &&
-                (req.byte_count > 1U)) {
-                srv->lpt_bytes_expected = req.byte_count;
-                srv->lpt_bytes_received = 0U;
-                srv->req_phase = (uint8_t)OLNK_REQ_PHASE_LPT_DATA;
-                srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
-                srv->state_elapsed_ms = 0UL;
-            } else {
-                olnk_lpt_write_resp_t resp;
-                size_t out_len = 0U;
-                resp.status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
-                resp.bytes_written = 0U;
-                (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
-                srv_queue_single_response(srv, (uint16_t)out_len);
+        case OLNK_OP_LPT_OUTPUT_BUSY:
+#ifndef OLNK_NO_PRINTER
+            handle_lpt_write_header(srv, buf, len);
+#else
+            {
+                olnk_lpt_write_req_t req;
+                if ((olnk_decode_lpt_write_req(buf, (size_t)len, &req) == OLNK_OK) &&
+                    (req.byte_count > 1U)) {
+                    srv->lpt_bytes_expected = req.byte_count;
+                    srv->lpt_bytes_received = 0U;
+                    srv->req_phase = (uint8_t)OLNK_REQ_PHASE_LPT_DATA;
+                    srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
+                    srv->state_elapsed_ms = 0UL;
+                } else {
+                    olnk_lpt_write_resp_t resp;
+                    size_t out_len = 0U;
+                    resp.status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+                    resp.bytes_written = 0U;
+                    (void)olnk_encode_lpt_write_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+                    srv_queue_single_response(srv, (uint16_t)out_len);
+                }
             }
+#endif /* !OLNK_NO_PRINTER */
             break;
-        }
 
         case OLNK_OP_LPT_OUTPUT_STATUS:
         case OLNK_OP_LPT_OUTPUT_FLUSH:
         case OLNK_OP_LPT_DEVICE_OPEN:
-        case OLNK_OP_LPT_DEVICE_CLOSE: {
-            size_t out_len = 0U;
-            (void)olnk_encode_status_only_resp(
-                OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT),
-                srv->tx_ctrl_buf,
-                sizeof(srv->tx_ctrl_buf),
-                &out_len
-            );
-            srv_queue_single_response(srv, (uint16_t)out_len);
+        case OLNK_OP_LPT_DEVICE_CLOSE:
+#ifndef OLNK_NO_PRINTER
+            handle_lpt_ctrl(srv, buf, len);
+#else
+            {
+                size_t out_len = 0U;
+                (void)olnk_encode_status_only_resp(
+                    OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT),
+                    srv->tx_ctrl_buf,
+                    sizeof(srv->tx_ctrl_buf),
+                    &out_len
+                );
+                srv_queue_single_response(srv, (uint16_t)out_len);
+            }
+#endif /* !OLNK_NO_PRINTER */
             break;
-        }
 
         case OLNK_OP_BIOS_PRN_WRITE:
         case OLNK_OP_BIOS_PRN_INIT:
         case OLNK_OP_BIOS_PRN_STATUS:
+#ifndef OLNK_NO_PRINTER
+            handle_bios_prn(srv, buf, len);
+#else
             srv->tx_ctrl_buf[0] = 0x29U; /* Out of paper / I/O error / timeout */
             srv_queue_single_response(srv, OLNK_LEN_BIOS_PRN_RESP);
+#endif /* !OLNK_NO_PRINTER */
             break;
 
         default: {
@@ -1391,6 +1654,16 @@ olnk_status_t olnk_server_init(
     srv->resp_phase = (uint8_t)OLNK_RESP_NONE;
     (void)srv_set_baud_idx(srv, (uint8_t)OLNK_BAUD_9600);
     return OLNK_OK;
+}
+
+void olnk_server_set_printer(
+    olnk_server_t *srv,
+    olnk_printer_t printer
+) {
+    if (srv == NULL) {
+        return;
+    }
+    srv->printer = printer;
 }
 
 void olnk_server_set_event_callback(
