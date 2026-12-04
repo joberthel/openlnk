@@ -295,6 +295,40 @@ class TestReleaseMetadataAndDosVerifier(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 verify_dos_binaries.verify_dos_binaries(bdir)
 
+    def test_verify_dos_binaries_validates_fxb_com(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            (bdir / "OPENSVR.EXE").write_bytes(b"MZ" + b"\x00" * 1022)
+            (bdir / "OPENSVR.MAP").write_text("Open Watcom Linker\n", encoding="utf-8")
+            (bdir / "OPENLNK.EXE").write_bytes(b"MZ" + b"\x00" * 1022)
+            (bdir / "OPENLNKX.MAP").write_text("Open Watcom Linker\n", encoding="utf-8")
+
+            sys_hdr = struct.pack("<IHHHB", 0xFFFFFFFF, 0x2842, 0x0012, 0x001D, 0) + b"OPENLNK"
+            sys_body = sys_hdr + b"\x00" * (0x500 - len(sys_hdr))
+            (bdir / "OPENLNK.SYS").write_bytes(sys_body)
+            (bdir / "OPENLNK.MAP").write_text(
+                "Open Watcom Linker\n"
+                "0100  _sys_bss_start\n"
+                "0400  _sys_resident_end\n"
+                "0500  _sys_init_end\n",
+                encoding="utf-8",
+            )
+
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 784)
+            lines = verify_dos_binaries.verify_dos_binaries(bdir)
+            self.assertEqual(len(lines), 4)
+            self.assertIn("FXB.COM", lines[3])
+
+            # Reject FXB.COM containing 0x1A (Ctrl-Z)
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 100 + b"\x1a" + b"\x90" * 100)
+            with self.assertRaisesRegex(AssertionError, "0x1A"):
+                verify_dos_binaries.verify_dos_binaries(bdir)
+
+            # Reject oversized FXB.COM
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 2049)
+            with self.assertRaisesRegex(AssertionError, "exceeds size budget"):
+                verify_dos_binaries.verify_dos_binaries(bdir)
+
     def test_esp32_arduino_platformio_bundle_builder(self) -> None:
         import zipfile
         from esp32.tools import make_arduino_bundle

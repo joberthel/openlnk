@@ -1,9 +1,10 @@
 # cleanroom/dos/Makefile.watcom
 # Cross-compile libopenlnk 16-bit Real-Mode MS-DOS targets (8.3 compliant)
-# using Open Watcom v2 — 100% Zero-CRT across all three targets:
+# using Open Watcom v2 — 100% Zero-CRT across all four targets:
 #   - OPENSVR.EXE  (16-bit DOS server with 8250/16550A + INT 25h/26h + INT 21h HAL)
 #   - OPENLNK.EXE  (16-bit DOS client CLI with 8250/16550A + INT 21h HAL)
 #   - OPENLNK.SYS  (16-bit Real-Mode MS-DOS Block Device Driver, zero-CRT, <= 64 KiB)
+#   - FXB.COM      (16-bit 8086/8088 /RCOPY Phase 2 bootstrap receiver, <= 2048 B, no 0x1A)
 #
 # Expected environment:
 #   WATCOM=/opt/watcom
@@ -61,7 +62,7 @@ SYS_OBJS = \
 
 EXE_ORDER = order clname CODE segment BEGTEXT clname BEGDATA clname DATA clname BSSBEG clname BSS clname BSSEND clname STACK
 
-all: $(BUILD_DIR) $(BUILD_DIR)/OPENSVR.EXE $(BUILD_DIR)/OPENLNK.EXE $(BUILD_DIR)/OPENLNK.SYS
+all: $(BUILD_DIR) $(BUILD_DIR)/OPENSVR.EXE $(BUILD_DIR)/OPENLNK.EXE $(BUILD_DIR)/OPENLNK.SYS $(BUILD_DIR)/FXB.COM
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -147,6 +148,12 @@ $(BUILD_DIR)/OPENLNK.SYS: $(SYS_OBJS)
 		echo "ERROR: $@ ($$fsize B) exceeds _sys_init_end ($$end_dec B / 0x$$end_hex)" >&2; \
 		exit 1; \
 	fi
+
+$(BUILD_DIR)/fxb_com.obj: fxb_com.asm
+	$(AS) $(ASFLAGS) -fo=$@ fxb_com.asm
+
+$(BUILD_DIR)/FXB.COM: $(BUILD_DIR)/fxb_com.obj
+	$(WLINK) format dos com option quiet option nodefaultlibs name $@ file $(BUILD_DIR)/fxb_com.obj
 
 clean:
 	rm -rf $(BUILD_DIR)
