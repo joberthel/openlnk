@@ -77,15 +77,22 @@ def run_checked(
 
 
 def stop_server(proc: subprocess.Popen[str]) -> None:
-    """Terminate an opensvr subprocess cleanly with kill() fallback."""
-    if proc.poll() is not None:
-        return
-    proc.terminate()
+    """Terminate an opensvr subprocess cleanly with kill() fallback and close streams."""
     try:
-        proc.wait(timeout=PROC_STOP_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=PROC_STOP_TIMEOUT_S)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=PROC_STOP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=PROC_STOP_TIMEOUT_S)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def wait_for_fifos(pipe_prefix: Path, proc: subprocess.Popen[str], timeout_s: float = FIFO_WAIT_TIMEOUT_S) -> None:
@@ -186,6 +193,8 @@ def test_posix_pty_serial(opensvr: Path, openlnk: Path, tmp_path: Path, hello_by
     share_dir = tmp_path / "share"
     m1, s1 = pty.openpty()
     m2, s2 = pty.openpty()
+    os.set_blocking(m1, False)
+    os.set_blocking(m2, False)
     stop_event = threading.Event()
     svr: subprocess.Popen[str] | None = None
 
@@ -253,12 +262,12 @@ def test_posix_pty_serial(opensvr: Path, openlnk: Path, tmp_path: Path, hello_by
         stop_event.set()
         if svr is not None:
             stop_server(svr)
+        bridge_thread.join(timeout=2.0)
         for fd in (m1, s1, m2, s2):
             try:
                 os.close(fd)
             except OSError:
                 pass
-        bridge_thread.join(timeout=2.0)
 
     print("[Test B] PASSED")
 

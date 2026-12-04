@@ -15,6 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
         with:
           fetch-depth: 0
 
@@ -66,6 +70,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Configure CMake (Unix)
         if: runner.os != 'Windows'
         env:
@@ -96,8 +104,11 @@ jobs:
       - name: Run native multi-OS E2E tests
         shell: bash
         run: |
-          PY="$(command -v python3 || command -v python)"
-          "$PY" tests/e2e/test_native_e2e.py --build-dir cleanroom/build
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            python tests/e2e/test_native_e2e.py --build-dir cleanroom/build
+          else
+            python3 tests/e2e/test_native_e2e.py --build-dir cleanroom/build
+          fi
 
       - name: Run AddressSanitizer & UndefinedBehaviorSanitizer tests
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'clang'
@@ -131,6 +142,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Cache Open Watcom v2 snapshot
         id: cache-watcom
@@ -172,6 +187,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - uses: actions/setup-java@v4
         with:
@@ -219,6 +238,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run Python tooling unit test suite
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
@@ -243,6 +266,10 @@ jobs:
       CCACHE_MAXSIZE: 256M
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Configure container ccache paths
         run: |
@@ -321,7 +348,7 @@ jobs:
           needs = json.loads(os.environ["NEEDS_JSON"])
           bad = {k: v.get("result") for k, v in needs.items() if v.get("result") != "success"}
           for k, v in sorted(needs.items()):
-              print(f"{k}: {v.get(\"result\")}")
+              print(f"{k}: {v.get('result')}")
           if bad:
               print("FAILED:", bad, file=sys.stderr)
               sys.exit(1)
