@@ -30,6 +30,7 @@
 #endif
 
 #include "openlnk/openlnk.h"
+#include "openlnk/fxb.h"
 #include "openlnk/server.h"
 #include "openlnk/storage.h"
 #include "openlnk/version.h"
@@ -38,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1434,6 +1436,204 @@ static int run_posix_server(
     return 0;
 }
 
+static void rcopy_extract_dos_name(const char *path, char *out_name, size_t out_cap) {
+    const char *base = path;
+    const char *p;
+    size_t i = 0U;
+
+    for (p = path; *p != '\0'; ++p) {
+        if ((*p == '/') || (*p == '\\')) {
+            base = p + 1;
+        }
+    }
+    while ((base[i] != '\0') && ((i + 1U) < out_cap)) {
+        char c = base[i];
+        if ((c >= 'a') && (c <= 'z')) {
+            c = (char)(c - 'a' + 'A');
+        }
+        out_name[i] = c;
+        i += 1U;
+    }
+    out_name[i] = '\0';
+}
+
+static void rcopy_file_dos_timestamp(const char *path, uint16_t *out_time, uint16_t *out_date) {
+    struct stat st;
+    struct tm *tmv;
+    uint16_t yr;
+
+    *out_time = 0U;
+    *out_date = (uint16_t)((1980U - 1980U) << 9U) | (1U << 5U) | 1U;
+    if (stat(path, &st) != 0) {
+        return;
+    }
+    tmv = localtime(&st.st_mtime);
+    if (tmv == NULL) {
+        return;
+    }
+    yr = (tmv->tm_year >= 80) ? (uint16_t)(tmv->tm_year - 80) : 0U;
+    *out_time = (uint16_t)(((uint16_t)tmv->tm_hour << 11U) |
+                           ((uint16_t)tmv->tm_min << 5U) |
+                           ((uint16_t)tmv->tm_sec >> 1U));
+    *out_date = (uint16_t)((yr << 9U) |
+                           ((uint16_t)(tmv->tm_mon + 1) << 5U) |
+                           (uint16_t)tmv->tm_mday);
+}
+
+static int run_posix_rcopy(
+    const char *port_path,
+    const char *pipe_prefix,
+    uint32_t pace_us,
+    bool verbose,
+    const char *fxb_com_path,
+    const char *const *file_paths,
+    size_t file_count
+) {
+    static uint8_t fxb_com_buf[16384U];
+    static olnk_rcopy_sender_t sender;
+    uint8_t chunk_buf[OLNK_FXB_MAX_CHUNK];
+    posix_hal_t hal;
+    olnk_transport_t tr;
+    FILE *fxb_fp;
+    size_t fxb_len;
+    olnk_status_t st;
+    size_t k;
+
+    fxb_fp = fopen(fxb_com_path, "rb");
+    if (fxb_fp == NULL) {
+        fprintf(stderr, "[opensvr] ERROR: Failed to open FXB binary '%s'\n", fxb_com_path);
+        return 1;
+    }
+    fxb_len = fread(fxb_com_buf, 1U, sizeof(fxb_com_buf), fxb_fp);
+    fclose(fxb_fp);
+    if (fxb_len == 0U) {
+        fprintf(stderr, "[opensvr] ERROR: FXB binary '%s' is empty\n", fxb_com_path);
+        return 1;
+    }
+
+    hal.rx_fd = -1;
+    hal.tx_fd = -1;
+    hal.is_serial = false;
+    hal.pace_us = pace_us;
+
+    if (pipe_prefix != NULL) {
+        if (!posix_open_pipe(pipe_prefix, &hal)) {
+            return 1;
+        }
+    } else if (port_path != NULL) {
+        if (!posix_open_serial(port_path, &hal)) {
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "[opensvr] ERROR: Specify --port <tty/pty> or --pipe <prefix> with --rcopy.\n");
+        return 2;
+    }
+
+    tr.read = posix_hal_read;
+    tr.write = posix_hal_write;
+    tr.set_baud = posix_hal_set_baud;
+    tr.user_data = &hal;
+
+    st = olnk_rcopy_sender_init(&sender, tr);
+    if (st != OLNK_OK) {
+        posix_close_hal(&hal);
+        return 1;
+    }
+
+    if (verbose) {
+        fprintf(stderr, "[opensvr] /RCOPY Phase 1: bootstrapping %s (%lu bytes) at 2400 bps...\n",
+                fxb_com_path, (unsigned long)fxb_len);
+    }
+    st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
+    if (st != OLNK_OK) {
+        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 1 failed (status=%d)\n", (int)st);
+        posix_close_hal(&hal);
+        return 1;
+    }
+
+    if (verbose) {
+        fprintf(stderr, "[opensvr] /RCOPY Phase 2: switching to 38400 bps and pinging FXB.COM...\n");
+    }
+    st = olnk_rcopy_phase2_begin(&sender);
+    if (st != OLNK_OK) {
+        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 2 ping failed (status=%d)\n", (int)st);
+        posix_close_hal(&hal);
+        return 1;
+    }
+
+    for (k = 0U; k < file_count; ++k) {
+        FILE *fp = fopen(file_paths[k], "rb");
+        uint64_t fsize64;
+        uint32_t fsize;
+        uint32_t sent = 0UL;
+        uint16_t dtime = 0U;
+        uint16_t ddate = 0U;
+        char dos_name[OLNK_FXB_FILENAME_LEN];
+        olnk_fxb_header_t hdr;
+
+        if (fp == NULL) {
+            fprintf(stderr, "[opensvr] ERROR: Failed to open file '%s'\n", file_paths[k]);
+            posix_close_hal(&hal);
+            return 1;
+        }
+        fsize64 = file_get_size(fp);
+        fsize = (uint32_t)fsize64;
+        (void)fseek(fp, 0L, SEEK_SET);
+        rcopy_extract_dos_name(file_paths[k], dos_name, sizeof(dos_name));
+        rcopy_file_dos_timestamp(file_paths[k], &dtime, &ddate);
+
+        if (verbose) {
+            fprintf(stderr, "[opensvr] /RCOPY sending %s (%lu bytes)...\n",
+                    dos_name, (unsigned long)fsize);
+        }
+        st = olnk_fxb_init_header(&hdr, (uint8_t)OLNK_FXB_OP_OPEN_FILE,
+                                  dos_name, 0x20U, dtime, ddate, fsize, 0U);
+        if (st == OLNK_OK) {
+            st = olnk_rcopy_send_file_begin(&sender, &hdr);
+        }
+        while ((st == OLNK_OK) && (sent < fsize)) {
+            size_t nread = fread(chunk_buf, 1U, sender.chunk_size, fp);
+            if (nread == 0U) {
+                break;
+            }
+            st = olnk_rcopy_send_file_chunk(&sender, &hdr, chunk_buf, (uint16_t)nread, sent);
+            sent += (uint32_t)nread;
+        }
+        fclose(fp);
+        if (st == OLNK_OK) {
+            st = olnk_rcopy_send_file_end(&sender, &hdr);
+        }
+        if (st != OLNK_OK) {
+            fprintf(stderr, "[opensvr] ERROR: /RCOPY transfer failed for '%s' (status=%d)\n",
+                    file_paths[k], (int)st);
+            posix_close_hal(&hal);
+            return 1;
+        }
+    }
+
+    st = olnk_rcopy_phase2_done(&sender);
+    if (st != OLNK_OK) {
+        fprintf(stderr, "[opensvr] ERROR: /RCOPY FXB_DONE failed (status=%d)\n", (int)st);
+        posix_close_hal(&hal);
+        return 1;
+    }
+
+    if (verbose) {
+        fprintf(stderr, "[opensvr] /RCOPY Phase 3: restoring target console at 2400 bps...\n");
+    }
+    st = olnk_rcopy_phase3_restore(&sender);
+    if (st != OLNK_OK) {
+        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 3 failed (status=%d)\n", (int)st);
+        posix_close_hal(&hal);
+        return 1;
+    }
+
+    fprintf(stderr, "[opensvr] /RCOPY complete: %lu file(s) transferred.\n",
+            (unsigned long)file_count);
+    posix_close_hal(&hal);
+    return 0;
+}
+
 #endif /* !_WIN32 */
 
 /* =========================================================================
@@ -1448,7 +1648,9 @@ static void print_usage(void) {
     printf("  opensvr --self-test\n");
     printf("  opensvr --port <tty/pty> --image <disk.vhd|disk.img> [options]\n");
     printf("  opensvr --pipe <prefix>  --dir <folder> [options]\n");
+    printf("  opensvr --port <tty/pty> --rcopy <fxb.com> <file1> [file2...]\n");
     printf("Options:\n");
+    printf("  --rcopy <fxb> <f...> Bootstrap a bare DOS PC via CTTY COM1 + FXB.COM\n");
     printf("  --image <path>       Attach RAW/VHD FAT12/FAT16 disk image (auto unit)\n");
     printf("  --dir <folder>       Share host folder as Virtual FAT16 drive (read-write + live refresh)\n");
     printf("  --drive <L>:<path>   Map image or folder to explicit server letter (e.g. C:~/dos_share)\n");
@@ -1475,6 +1677,9 @@ int main(int argc, char **argv) {
     uint8_t max_baud_idx = (uint8_t)OLNK_BAUD_115200;
     uint32_t pace_us = 0UL;
     uint32_t idle_timeout_ms = 60000UL;
+    const char *rcopy_fxb_path = NULL;
+    const char *rcopy_files[32];
+    size_t rcopy_file_count = 0U;
     bool read_only = false;
     bool echo_mode = true;
     bool verbose = false;
@@ -1553,8 +1758,21 @@ int main(int argc, char **argv) {
             pace_us = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if ((strcmp(argv[i], "--idle-timeout") == 0) && ((i + 1) < argc)) {
             idle_timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if ((strcmp(argv[i], "--verbose") == 0) || (strcmp(argv[i], "-v") == 0)) {
+        } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
             verbose = true;
+        } else if ((strcmp(argv[i], "--rcopy") == 0) && ((i + 2) < argc)) {
+            rcopy_fxb_path = argv[++i];
+            while (((i + 1) < argc) && (argv[i + 1][0] != '-')) {
+                if (rcopy_file_count < (sizeof(rcopy_files) / sizeof(rcopy_files[0]))) {
+                    rcopy_files[rcopy_file_count++] = argv[++i];
+                } else {
+                    ++i;
+                }
+            }
+            if (rcopy_file_count == 0U) {
+                fprintf(stderr, "[opensvr] ERROR: --rcopy requires <fxb.com> <file1> [file2...]\n");
+                return 2;
+            }
         } else {
             fprintf(stderr, "[opensvr] ERROR: Unknown or incomplete argument '%s'\n", argv[i]);
             print_usage();
@@ -1565,6 +1783,27 @@ int main(int argc, char **argv) {
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
         print_usage();
         return 0;
+    }
+
+    if (rcopy_fxb_path != NULL) {
+#if defined(_WIN32)
+        (void)pace_us;
+        (void)verbose;
+        (void)rcopy_files;
+        (void)rcopy_file_count;
+        fprintf(stderr, "[opensvr] POSIX --rcopy mode requires Linux or macOS.\n");
+        return 1;
+#else
+        return run_posix_rcopy(
+            port_path,
+            pipe_prefix,
+            pace_us,
+            verbose,
+            rcopy_fxb_path,
+            rcopy_files,
+            rcopy_file_count
+        );
+#endif
     }
 
     if (image_count == 0U) {

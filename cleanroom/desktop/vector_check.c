@@ -5,6 +5,7 @@
  * for 24/24 differential parity verification against Kaitai Struct test vectors.
  */
 #include "openlnk/openlnk.h"
+#include "openlnk/fxb.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +76,21 @@ static void capture_frame(const olnk_wire_frame_t *frame, void *user_data) {
     cap->frame = *frame;
 }
 
+static void print_json_escaped_ascii(const char *s, size_t max_len) {
+    size_t i;
+    putchar('"');
+    for (i = 0U; (i < max_len) && (s[i] != '\0'); ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c == '"') || (c == '\\')) {
+            putchar('\\');
+            putchar((int)c);
+        } else if ((c >= 0x20U) && (c <= 0x7EU)) {
+            putchar((int)c);
+        }
+    }
+    putchar('"');
+}
+
 int main(int argc, char **argv) {
     static char input_hex[OLNK_FRAME_BUFFER_SIZE * 2U + 1024U];
     static uint8_t raw[OLNK_FRAME_BUFFER_SIZE + 64U];
@@ -84,12 +100,23 @@ int main(int argc, char **argv) {
     olnk_transport_t tr;
     capture_t cap;
     olnk_status_t st;
+    bool force_fxb = false;
+    const char *hex_arg = NULL;
+    int arg_idx;
 
     memset(&tr, 0, sizeof(tr));
     memset(&cap, 0, sizeof(cap));
 
-    if (argc >= 2) {
-        if (parse_hex(argv[1], raw, sizeof(raw), &raw_len) != 0) {
+    for (arg_idx = 1; arg_idx < argc; ++arg_idx) {
+        if (strcmp(argv[arg_idx], "--fxb") == 0) {
+            force_fxb = true;
+        } else if (hex_arg == NULL) {
+            hex_arg = argv[arg_idx];
+        }
+    }
+
+    if (hex_arg != NULL) {
+        if (parse_hex(hex_arg, raw, sizeof(raw), &raw_len) != 0) {
             printf("{\"status\":\"INVALID_HEX\"}\n");
             return 2;
         }
@@ -125,6 +152,52 @@ int main(int argc, char **argv) {
         printf("{\"status\":\"INVALID_FRAME\",\"detail\":\"TRAILING_BYTES\",\"bytes_processed\":%lu}\n",
                (unsigned long)consumed);
         return 0;
+    }
+
+    {
+        bool decode_fxb = force_fxb ||
+            ((cap.frame.payload_length == OLNK_FXB_HEADER_SIZE) &&
+             ((cap.frame.payload[0] == (uint8_t)OLNK_FXB_OP_OPEN_FILE) ||
+              (cap.frame.payload[0] == (uint8_t)OLNK_FXB_OP_CLOSE_FILE))) ||
+            ((cap.frame.payload_length >= OLNK_FXB_WRITE_DATA_HDR_SIZE) &&
+             (cap.frame.payload[0] == (uint8_t)OLNK_FXB_OP_WRITE_DATA));
+
+        if (decode_fxb) {
+            olnk_fxb_header_t fxb_hdr;
+            olnk_status_t fst = olnk_fxb_decode_header(
+                cap.frame.payload,
+                cap.frame.payload_length,
+                &fxb_hdr
+            );
+            if (fst != OLNK_OK) {
+                printf("{\"status\":\"INVALID_FRAME\",\"detail\":\"INVALID_FXB_HEADER\",\"bytes_processed\":%lu}\n",
+                       (unsigned long)consumed);
+                return 0;
+            }
+            printf(
+                "{\"status\":\"OK\",\"header\":%u,\"is_short_len\":%s,"
+                "\"more_fragments\":%s,\"echo_request\":%s,\"sequence_number\":%u,"
+                "\"len_payload\":%u,\"crc16\":%u,\"bytes_processed\":%lu,"
+                "\"fxb\":{\"fxb_op\":%u,\"file_attr\":%u,\"dos_time\":%u,"
+                "\"dos_date\":%u,\"file_size\":%lu,\"filename_ascii\":",
+                (unsigned int)cap.frame.header,
+                cap.frame.is_short_len ? "true" : "false",
+                cap.frame.more_fragments ? "true" : "false",
+                cap.frame.echo_request ? "true" : "false",
+                (unsigned int)cap.frame.sequence_number,
+                (unsigned int)cap.frame.payload_length,
+                (unsigned int)cap.frame.crc16,
+                (unsigned long)consumed,
+                (unsigned int)fxb_hdr.op,
+                (unsigned int)fxb_hdr.attr,
+                (unsigned int)fxb_hdr.dos_time,
+                (unsigned int)fxb_hdr.dos_date,
+                (unsigned long)fxb_hdr.file_size
+            );
+            print_json_escaped_ascii(fxb_hdr.filename, sizeof(fxb_hdr.filename));
+            printf("}}\n");
+            return 0;
+        }
     }
 
     printf(

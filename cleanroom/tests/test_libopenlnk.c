@@ -7,6 +7,7 @@
  */
 #include "openlnk/client.h"
 #include "openlnk/crc16.h"
+#include "openlnk/fxb.h"
 #include "openlnk/openlnk.h"
 #include "openlnk/protocol.h"
 #include "openlnk/server.h"
@@ -1076,6 +1077,406 @@ static void test_serial_burst_wire_timeout_and_resync_recovery(void) {
     }
 }
 
+/* =========================================================================
+ * /RCOPY FXB Codec & Full Phase 1 -> 2 -> 3 Loopback Tests
+ * ========================================================================= */
+
+static void test_fxb_codec_and_fixture_parity(void) {
+    /* Exact 183-byte payload from tests/fixtures/21_fxb_open_intersvr.json */
+    static const uint8_t k_fixture_payload[OLNK_FXB_HEADER_SIZE] = {
+        0x01U,
+        0x52U, 0x65U, 0x63U, 0x65U, 0x69U, 0x76U, 0x69U, 0x6EU, 0x67U, 0x20U,
+        0x49U, 0x4EU, 0x54U, 0x45U, 0x52U, 0x53U, 0x56U, 0x52U, 0x2EU, 0x45U,
+        0x58U, 0x45U, 0x20U, 0x28U, 0x33U, 0x37U, 0x34U, 0x32U, 0x36U, 0x29U,
+        0x20U, 0x20U, 0x20U, 0x30U, 0x25U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x45U, 0x72U, 0x72U, 0x6FU, 0x72U, 0x20U, 0x63U, 0x72U, 0x65U, 0x61U,
+        0x74U, 0x69U, 0x6EU, 0x67U, 0x20U, 0x66U, 0x69U, 0x6CU, 0x65U, 0x20U,
+        0x49U, 0x4EU, 0x54U, 0x45U, 0x52U, 0x53U, 0x56U, 0x52U, 0x2EU, 0x45U,
+        0x58U, 0x45U, 0x2EU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x20U, 0xCBU, 0xA9U, 0x7AU, 0x5DU, 0x32U, 0x92U, 0x00U, 0x00U,
+        0x49U, 0x4EU, 0x54U, 0x45U, 0x52U, 0x53U, 0x56U, 0x52U, 0x2EU, 0x45U,
+        0x58U, 0x45U, 0x00U
+    };
+    olnk_fxb_header_t dec;
+    olnk_fxb_header_t enc_hdr;
+    uint8_t enc[OLNK_FXB_WRITE_DATA_HDR_SIZE + 16U];
+    size_t enc_len = 0U;
+    uint8_t len_and_payload[1U + OLNK_FXB_HEADER_SIZE];
+    uint8_t chunk_sample[5] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
+
+    EXPECT_EQ_U32(olnk_fxb_decode_header(k_fixture_payload, sizeof(k_fixture_payload), &dec), OLNK_OK);
+    EXPECT_EQ_U32(dec.op, (uint32_t)OLNK_FXB_OP_OPEN_FILE);
+    EXPECT_EQ_U32(dec.attr, 0x20U);
+    EXPECT_EQ_U32(dec.dos_time, 43467U);
+    EXPECT_EQ_U32(dec.dos_date, 23930U);
+    EXPECT_EQ_U32(dec.file_size, 37426UL);
+    EXPECT_TRUE(strcmp(dec.filename, "INTERSVR.EXE") == 0);
+    EXPECT_TRUE(strcmp(dec.progress_msg, "Receiving INTERSVR.EXE (37426)   0%") == 0);
+    EXPECT_TRUE(strcmp(dec.error_msg, "Error creating file INTERSVR.EXE.") == 0);
+
+    /* Re-encode via olnk_fxb_init_header and verify exact byte-for-byte parity */
+    EXPECT_EQ_U32(olnk_fxb_init_header(&enc_hdr, (uint8_t)OLNK_FXB_OP_OPEN_FILE,
+                                        "intersvr.exe", 0x20U, 43467U, 23930U, 37426UL, 0U),
+                  OLNK_OK);
+    EXPECT_EQ_U32(olnk_fxb_encode_header(&enc_hdr, enc, sizeof(enc), &enc_len), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)enc_len, (uint32_t)OLNK_FXB_HEADER_SIZE);
+    EXPECT_TRUE(memcmp(enc, k_fixture_payload, OLNK_FXB_HEADER_SIZE) == 0);
+
+    len_and_payload[0] = (uint8_t)OLNK_FXB_HEADER_SIZE;
+    memcpy(&len_and_payload[1], enc, OLNK_FXB_HEADER_SIZE);
+    EXPECT_EQ_U32(olnk_crc16_genibus(len_and_payload, sizeof(len_and_payload)), 0x0FA5U);
+
+    /* Encode WRITE_DATA, DONE, PING */
+    EXPECT_EQ_U32(olnk_fxb_encode_write_data(&enc_hdr, chunk_sample, 5U, enc, sizeof(enc), &enc_len), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)enc_len, (uint32_t)(OLNK_FXB_WRITE_DATA_HDR_SIZE + 5U));
+    EXPECT_EQ_U32(enc[0], (uint32_t)OLNK_FXB_OP_WRITE_DATA);
+    EXPECT_EQ_U32(olnk_read_u16_le(&enc[183]), 5U);
+    EXPECT_TRUE(memcmp(&enc[185], chunk_sample, 5U) == 0);
+
+    EXPECT_EQ_U32(olnk_fxb_encode_done(enc, sizeof(enc), &enc_len), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)enc_len, 1U);
+    EXPECT_EQ_U32(enc[0], (uint32_t)OLNK_FXB_OP_DONE);
+
+    EXPECT_EQ_U32(olnk_fxb_encode_ping(NULL, enc, sizeof(enc), &enc_len), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)enc_len, 2U);
+    EXPECT_EQ_U32(enc[0], (uint32_t)OLNK_FXB_OP_PING);
+    EXPECT_EQ_U32(enc[1], 0x00U);
+
+    EXPECT_EQ_U32(olnk_fxb_encode_ping("OK", enc, sizeof(enc), &enc_len), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)enc_len, 4U);
+    EXPECT_EQ_U32(enc[0], (uint32_t)OLNK_FXB_OP_PING);
+    EXPECT_TRUE(strcmp((const char *)&enc[1], "OK") == 0);
+
+    /* Invalid / boundary arguments */
+    EXPECT_EQ_U32(olnk_fxb_decode_header(k_fixture_payload, 10U, &dec), OLNK_ERR_INVALID_FRAME);
+    EXPECT_EQ_U32(olnk_fxb_encode_header(&enc_hdr, enc, 10U, &enc_len), OLNK_ERR_BUFFER_OVERFLOW);
+    EXPECT_EQ_U32(olnk_fxb_encode_write_data(&enc_hdr, chunk_sample, 9000U, enc, sizeof(enc), &enc_len),
+                  OLNK_ERR_BUFFER_OVERFLOW);
+}
+
+typedef enum {
+    SIM_SHELL_IDLE = 0,
+    SIM_SHELL_COPY_COM1 = 1,
+    SIM_FXB_WAIT_HDR = 2,
+    SIM_FXB_WAIT_LEN_SHORT = 3,
+    SIM_FXB_WAIT_LEN_LO = 4,
+    SIM_FXB_WAIT_LEN_HI = 5,
+    SIM_FXB_WAIT_BODY = 6
+} sim_rcopy_state_t;
+
+typedef struct {
+    char filename[13];
+    uint8_t attr;
+    uint16_t dos_time;
+    uint16_t dos_date;
+    uint32_t expected_size;
+    uint32_t received_size;
+    bool closed;
+    uint8_t data[6000];
+} sim_rcopy_file_t;
+
+typedef struct {
+    lb_ring_t to_host;
+    sim_rcopy_state_t state;
+    uint32_t host_baud;
+    uint32_t baud_history[8];
+    size_t baud_history_count;
+
+    /* Phase 1 COMMAND.COM state */
+    char cmd_line[128];
+    size_t cmd_len;
+    uint8_t fxb_com_rx[1024];
+    size_t fxb_com_len;
+    bool echo_msg_seen;
+    bool ctty_con_seen;
+
+    /* Phase 2 FXB.COM receiver state */
+    uint8_t expected_seq;
+    uint8_t cur_hdr;
+    bool cur_short;
+    uint16_t cur_len;
+    uint8_t frame_buf[OLNK_FRAME_BUFFER_SIZE];
+    size_t frame_pos;
+    size_t frame_target;
+
+    uint32_t ping_count;
+    bool done_seen;
+    sim_rcopy_file_t files[2];
+    size_t file_count;
+    int active_file_idx;
+} sim_rcopy_target_t;
+
+static void sim_push_str(sim_rcopy_target_t *t, const char *s) {
+    lb_ring_push(&t->to_host, (const uint8_t *)s, strlen(s));
+}
+
+static void sim_handle_fxb_frame(sim_rcopy_target_t *t) {
+    /* frame_buf[0..len_bytes + cur_len + 2 - 1] */
+    size_t len_bytes = t->cur_short ? 1U : 2U;
+    const uint8_t *payload = &t->frame_buf[len_bytes];
+    uint8_t op;
+
+    if (!olnk_crc16_check_residue(t->frame_buf, len_bytes + (size_t)t->cur_len + 2U)) {
+        return; /* Silent drain on CRC error */
+    }
+
+    /* Send final_ack == hdr and advance seq */
+    lb_ring_push(&t->to_host, &t->cur_hdr, 1U);
+    t->expected_seq = (uint8_t)((t->expected_seq + 1U) & OLNK_HDR_SEQ_MASK);
+
+    if (t->cur_len == 0U) {
+        return;
+    }
+    op = payload[0];
+    if (op == (uint8_t)OLNK_FXB_OP_PING) {
+        t->ping_count += 1U;
+    } else if (op == (uint8_t)OLNK_FXB_OP_OPEN_FILE) {
+        olnk_fxb_header_t hdr;
+        if ((olnk_fxb_decode_header(payload, t->cur_len, &hdr) == OLNK_OK) &&
+            (t->file_count < 2U)) {
+            sim_rcopy_file_t *f = &t->files[t->file_count];
+            memset(f, 0, sizeof(*f));
+            memcpy(f->filename, hdr.filename, sizeof(f->filename));
+            f->attr = hdr.attr;
+            f->dos_time = hdr.dos_time;
+            f->dos_date = hdr.dos_date;
+            f->expected_size = hdr.file_size;
+            t->active_file_idx = (int)t->file_count;
+            t->file_count += 1U;
+        }
+    } else if (op == (uint8_t)OLNK_FXB_OP_WRITE_DATA) {
+        olnk_fxb_header_t hdr;
+        if ((t->cur_len >= OLNK_FXB_WRITE_DATA_HDR_SIZE) &&
+            (olnk_fxb_decode_header(payload, t->cur_len, &hdr) == OLNK_OK) &&
+            (t->active_file_idx >= 0)) {
+            uint16_t chunk_len = olnk_read_u16_le(&payload[OLNK_FXB_HEADER_SIZE]);
+            sim_rcopy_file_t *f = &t->files[t->active_file_idx];
+            if ((size_t)t->cur_len == (OLNK_FXB_WRITE_DATA_HDR_SIZE + (size_t)chunk_len)) {
+                if ((f->received_size + (uint32_t)chunk_len) <= sizeof(f->data)) {
+                    memcpy(&f->data[f->received_size],
+                           &payload[OLNK_FXB_WRITE_DATA_HDR_SIZE],
+                           (size_t)chunk_len);
+                    f->received_size += (uint32_t)chunk_len;
+                }
+            }
+        }
+    } else if (op == (uint8_t)OLNK_FXB_OP_CLOSE_FILE) {
+        if (t->active_file_idx >= 0) {
+            t->files[t->active_file_idx].closed = true;
+            t->active_file_idx = -1;
+        }
+    } else if (op == (uint8_t)OLNK_FXB_OP_DONE) {
+        t->done_seen = true;
+        t->state = SIM_SHELL_IDLE;
+        sim_push_str(t, "\r\nC:\\>");
+    }
+}
+
+static void sim_target_rx_byte(sim_rcopy_target_t *t, uint8_t b) {
+    if (t->state == SIM_SHELL_IDLE) {
+        if (b == (uint8_t)OLNK_FXB_CTRL_C) {
+            t->cmd_len = 0U;
+            sim_push_str(t, "^C\r\nC:\\>");
+        } else if (b == (uint8_t)'\r') {
+            t->cmd_line[t->cmd_len] = '\0';
+            if (strcmp(t->cmd_line, "echo Loading bootstrap > CON") == 0) {
+                t->echo_msg_seen = true;
+                sim_push_str(t, "\r\nC:\\>");
+            } else if (strcmp(t->cmd_line, "COPY COM1: FXB.COM") == 0) {
+                t->fxb_com_len = 0U;
+                t->state = SIM_SHELL_COPY_COM1;
+                sim_push_str(t, "\r\n");
+            } else if (strcmp(t->cmd_line, "fxb") == 0) {
+                t->expected_seq = 0U;
+                t->state = SIM_FXB_WAIT_HDR;
+                sim_push_str(t, "\r\n");
+            } else if (strcmp(t->cmd_line, "ctty con") == 0) {
+                t->ctty_con_seen = true;
+                sim_push_str(t, "\r\n");
+            } else {
+                sim_push_str(t, "\r\nC:\\>");
+            }
+            t->cmd_len = 0U;
+        } else if (t->cmd_len + 1U < sizeof(t->cmd_line)) {
+            t->cmd_line[t->cmd_len++] = (char)b;
+        }
+        return;
+    }
+
+    if (t->state == SIM_SHELL_COPY_COM1) {
+        if (b == (uint8_t)OLNK_FXB_CTRL_Z) {
+            t->state = SIM_SHELL_IDLE;
+            sim_push_str(t, "        1 file(s) copied\r\nC:\\>");
+        } else if (t->fxb_com_len < sizeof(t->fxb_com_rx)) {
+            t->fxb_com_rx[t->fxb_com_len++] = b;
+        }
+        return;
+    }
+
+    if (t->state == SIM_FXB_WAIT_HDR) {
+        if ((b & OLNK_HDR_SEQ_MASK) == t->expected_seq) {
+            /* FXB.COM always replies in Burst Mode: ack_hdr = (~hdr) & 0xFB */
+            uint8_t ack = (uint8_t)((uint8_t)(~b) & 0xFBU);
+            t->cur_hdr = b;
+            t->cur_short = ((b & OLNK_HDR_SHORT_LEN) != 0U);
+            t->frame_pos = 0U;
+            lb_ring_push(&t->to_host, &ack, 1U);
+            t->state = t->cur_short ? SIM_FXB_WAIT_LEN_SHORT : SIM_FXB_WAIT_LEN_LO;
+        }
+        return;
+    }
+
+    if (t->state == SIM_FXB_WAIT_LEN_SHORT) {
+        t->frame_buf[0] = b;
+        t->cur_len = (uint16_t)b;
+        t->frame_pos = 1U;
+        t->frame_target = 1U + (size_t)t->cur_len + 2U;
+        t->state = SIM_FXB_WAIT_BODY;
+        return;
+    }
+
+    if (t->state == SIM_FXB_WAIT_LEN_LO) {
+        t->frame_buf[0] = b;
+        t->frame_pos = 1U;
+        t->state = SIM_FXB_WAIT_LEN_HI;
+        return;
+    }
+
+    if (t->state == SIM_FXB_WAIT_LEN_HI) {
+        t->frame_buf[1] = b;
+        t->cur_len = olnk_read_u16_le(t->frame_buf);
+        t->frame_pos = 2U;
+        t->frame_target = 2U + (size_t)t->cur_len + 2U;
+        t->state = SIM_FXB_WAIT_BODY;
+        return;
+    }
+
+    if (t->state == SIM_FXB_WAIT_BODY) {
+        if (t->frame_pos < sizeof(t->frame_buf)) {
+            t->frame_buf[t->frame_pos++] = b;
+        }
+        if (t->frame_pos >= t->frame_target) {
+            t->state = SIM_FXB_WAIT_HDR;
+            sim_handle_fxb_frame(t);
+        }
+    }
+}
+
+static int sim_rcopy_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    sim_rcopy_target_t *t = (sim_rcopy_target_t *)ud;
+    (void)timeout_ms;
+    return (int)lb_ring_pop(&t->to_host, buf, len);
+}
+
+static int sim_rcopy_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    sim_rcopy_target_t *t = (sim_rcopy_target_t *)ud;
+    size_t i;
+    (void)timeout_ms;
+    for (i = 0U; i < len; ++i) {
+        sim_target_rx_byte(t, buf[i]);
+    }
+    return (int)len;
+}
+
+static bool sim_rcopy_set_baud(uint32_t baudrate, void *ud) {
+    sim_rcopy_target_t *t = (sim_rcopy_target_t *)ud;
+    t->host_baud = baudrate;
+    if (t->baud_history_count < 8U) {
+        t->baud_history[t->baud_history_count++] = baudrate;
+    }
+    return true;
+}
+
+static void test_rcopy_loopback_phase1_to_phase3(void) {
+    static sim_rcopy_target_t target;
+    static olnk_rcopy_sender_t sender;
+    static uint8_t fxb_com[784];
+    static uint8_t file1_data[5000];
+    static uint8_t file2_data[123];
+    olnk_transport_t tr;
+    size_t i;
+
+    memset(&target, 0, sizeof(target));
+    target.active_file_idx = -1;
+
+    for (i = 0U; i < sizeof(fxb_com); ++i) {
+        fxb_com[i] = (uint8_t)((i * 37U + 0xA5U) & 0xFFU);
+    }
+    /* Ensure no accidental 0x1A Ctrl-Z in synthetic FXB.COM payload */
+    for (i = 0U; i < sizeof(fxb_com); ++i) {
+        if (fxb_com[i] == (uint8_t)OLNK_FXB_CTRL_Z) {
+            fxb_com[i] = 0x1BU;
+        }
+    }
+    for (i = 0U; i < sizeof(file1_data); ++i) {
+        file1_data[i] = (uint8_t)((i ^ (i >> 5U)) & 0xFFU);
+    }
+    for (i = 0U; i < sizeof(file2_data); ++i) {
+        file2_data[i] = (uint8_t)('A' + (i % 26U));
+    }
+
+    tr.read = sim_rcopy_read;
+    tr.write = sim_rcopy_write;
+    tr.set_baud = sim_rcopy_set_baud;
+    tr.user_data = &target;
+
+    EXPECT_EQ_U32(olnk_rcopy_sender_init(&sender, tr), OLNK_OK);
+
+    /* Phase 1: CTTY COM1 + COPY COM1: FXB.COM + fxb */
+    EXPECT_EQ_U32(olnk_rcopy_phase1_bootstrap(&sender, fxb_com, sizeof(fxb_com)), OLNK_OK);
+    EXPECT_TRUE(target.echo_msg_seen);
+    EXPECT_EQ_U32((uint32_t)target.fxb_com_len, (uint32_t)sizeof(fxb_com));
+    EXPECT_TRUE(memcmp(target.fxb_com_rx, fxb_com, sizeof(fxb_com)) == 0);
+
+    /* Phase 2: 38400 bps Burst Mode FXB transfer */
+    EXPECT_EQ_U32(olnk_rcopy_phase2_begin(&sender), OLNK_OK);
+    EXPECT_EQ_U32(target.ping_count, 1U);
+
+    EXPECT_EQ_U32(olnk_rcopy_send_file_mem(&sender, "INTERSVR.EXE", 0x20U, 0x1234U, 0x5678U,
+                                          file1_data, sizeof(file1_data)), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_send_file_mem(&sender, "README.TXT", 0x01U, 0x4321U, 0x2100U,
+                                          file2_data, sizeof(file2_data)), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_phase2_done(&sender), OLNK_OK);
+    EXPECT_TRUE(target.done_seen);
+
+    /* Phase 3: 2400 bps console restoration */
+    EXPECT_EQ_U32(olnk_rcopy_phase3_restore(&sender), OLNK_OK);
+    EXPECT_TRUE(target.ctty_con_seen);
+
+    /* Verify exact file reconstruction and baud transitions */
+    EXPECT_EQ_U32((uint32_t)target.file_count, 2U);
+    EXPECT_TRUE(strcmp(target.files[0].filename, "INTERSVR.EXE") == 0);
+    EXPECT_EQ_U32(target.files[0].attr, 0x20U);
+    EXPECT_EQ_U32(target.files[0].dos_time, 0x1234U);
+    EXPECT_EQ_U32(target.files[0].dos_date, 0x5678U);
+    EXPECT_EQ_U32(target.files[0].expected_size, (uint32_t)sizeof(file1_data));
+    EXPECT_EQ_U32(target.files[0].received_size, (uint32_t)sizeof(file1_data));
+    EXPECT_TRUE(target.files[0].closed);
+    EXPECT_TRUE(memcmp(target.files[0].data, file1_data, sizeof(file1_data)) == 0);
+
+    EXPECT_TRUE(strcmp(target.files[1].filename, "README.TXT") == 0);
+    EXPECT_EQ_U32(target.files[1].attr, 0x01U);
+    EXPECT_EQ_U32(target.files[1].dos_time, 0x4321U);
+    EXPECT_EQ_U32(target.files[1].dos_date, 0x2100U);
+    EXPECT_EQ_U32(target.files[1].expected_size, (uint32_t)sizeof(file2_data));
+    EXPECT_EQ_U32(target.files[1].received_size, (uint32_t)sizeof(file2_data));
+    EXPECT_TRUE(target.files[1].closed);
+    EXPECT_TRUE(memcmp(target.files[1].data, file2_data, sizeof(file2_data)) == 0);
+
+    EXPECT_EQ_U32((uint32_t)target.baud_history_count, 3U);
+    EXPECT_EQ_U32(target.baud_history[0], 2400UL);
+    EXPECT_EQ_U32(target.baud_history[1], 38400UL);
+    EXPECT_EQ_U32(target.baud_history[2], 2400UL);
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -1086,6 +1487,8 @@ int main(void) {
     test_storage_helpers();
     test_high_level_client_rpc_engine();
     test_serial_burst_wire_timeout_and_resync_recovery();
+    test_fxb_codec_and_fixture_parity();
+    test_rcopy_loopback_phase1_to_phase3();
 
     if (g_failures == 0) {
         printf("All libopenlnk C99 MS-DOS 6.22 protocol tests PASSED.\n");
