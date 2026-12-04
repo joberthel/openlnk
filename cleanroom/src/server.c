@@ -996,7 +996,11 @@ static void handle_lpt_data(
                              : 0U;
     uint16_t to_write = (len < remaining) ? len : remaining;
 
-    srv->lpt_bytes_received = (uint16_t)(srv->lpt_bytes_received + len);
+    if (len > (uint16_t)(0xFFFFU - srv->lpt_bytes_received)) {
+        srv->lpt_bytes_received = 0xFFFFU;
+    } else {
+        srv->lpt_bytes_received = (uint16_t)(srv->lpt_bytes_received + len);
+    }
 
     if ((srv->lpt_error_status == 0U) && (to_write > 0U)) {
         uint16_t chunk_written = 0U;
@@ -1059,7 +1063,7 @@ static void handle_lpt_ctrl(olnk_server_t *srv, const uint8_t *buf, uint16_t len
                 st = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_COMMAND);
                 break;
         }
-        if ((st == 0U) && ((st & OLNK_DOS_STATUS_ERROR) == 0U)) {
+        if (st == 0U) {
             st = OLNK_DOS_STATUS_DONE;
         }
     }
@@ -1129,7 +1133,11 @@ static void handle_rpc_frame(
 #ifndef OLNK_NO_PRINTER
         handle_lpt_data(srv, buf, len, more_fragments);
 #else
+        if (len > (uint16_t)(0xFFFFU - srv->lpt_bytes_received)) {
+        srv->lpt_bytes_received = 0xFFFFU;
+    } else {
         srv->lpt_bytes_received = (uint16_t)(srv->lpt_bytes_received + len);
+    }
         if (more_fragments && (srv->lpt_bytes_received < srv->lpt_bytes_expected)) {
             srv->srv_state = (uint8_t)OLNK_SRV_IDLE_RX;
             return;
