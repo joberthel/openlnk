@@ -317,7 +317,8 @@ def test_posix_fat_write(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     """Test D: FAT Write E2E (mkdir -> put -> ls -> get -> rm)."""
     print("[Test D] FAT Write E2E (mkdir -> put -> ls -> get -> rm)...")
     write_pipe = tmp_path / "write_pipe"
-    share_dir = tmp_path / "share"
+    share_dir = tmp_path / "write_share"
+    share_dir.mkdir(exist_ok=True)
 
     upload_src = tmp_path / "upload_src.bin"
     upload_bytes = bytes(((i * 53 + (i >> 5) * 19) ^ 0x5A) & 0xFF for i in range(5000))
@@ -535,6 +536,8 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
     except subprocess.TimeoutExpired:
         stop_server(svr)
         peer_thread.join(timeout=2.0)
+        if peer_errors:
+            raise AssertionError(f"Mock DOS peer failed: {peer_errors[0]!r}")
         raise AssertionError("opensvr --rcopy timed out")
 
     peer_thread.join(timeout=2.0)
