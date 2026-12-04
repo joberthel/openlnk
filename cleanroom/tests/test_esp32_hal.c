@@ -14,6 +14,7 @@
  * Strictly ISO C99, zero dynamic allocation (malloc/free), zero floating-point.
  */
 #include "openlnk_esp32.h"
+#include "openlnk/fxb.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -1781,12 +1782,216 @@ static void test_esp32_client_and_vfs_loopback(void) {
     CHECK(olnk_esp32_uart_deinit(&g_e2e_srv_uart) == OLNK_OK, "Server loopback UART deinit");
 }
 
+/* =========================================================================
+ * Test 7: ESP32 Server LPT Printer Wiring & FXB /RCOPY Codec Integration
+ * ========================================================================= */
+
+typedef struct {
+    bool present[OLNK_MAX_LPTS];
+    uint32_t open_calls;
+    uint32_t close_calls;
+    uint32_t flush_calls;
+    uint32_t write_calls;
+    uint16_t bytes_written;
+    uint8_t last_buf[64];
+} mock_esp32_printer_t;
+
+static bool mock_esp32_prn_is_present(uint8_t lpt_index, void *user_data) {
+    const mock_esp32_printer_t *mp = (const mock_esp32_printer_t *)user_data;
+    if ((mp == NULL) || (lpt_index >= OLNK_MAX_LPTS)) {
+        return false;
+    }
+    return mp->present[lpt_index];
+}
+
+static uint16_t mock_esp32_prn_write(
+    uint8_t lpt_index,
+    const uint8_t *data,
+    uint16_t len,
+    uint16_t *out_written,
+    void *user_data
+) {
+    mock_esp32_printer_t *mp = (mock_esp32_printer_t *)user_data;
+    uint16_t copy_len = len;
+    (void)lpt_index;
+    if ((mp == NULL) || (data == NULL)) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
+    }
+    if (copy_len > (uint16_t)sizeof(mp->last_buf)) {
+        copy_len = (uint16_t)sizeof(mp->last_buf);
+    }
+    memcpy(mp->last_buf, data, copy_len);
+    mp->write_calls += 1UL;
+    mp->bytes_written = len;
+    if (out_written != NULL) {
+        *out_written = len;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_esp32_prn_get_status(
+    uint8_t lpt_index,
+    uint8_t *out_bios_status,
+    void *user_data
+) {
+    const mock_esp32_printer_t *mp = (const mock_esp32_printer_t *)user_data;
+    (void)lpt_index;
+    if ((mp == NULL) || (out_bios_status == NULL)) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_GENERAL_FAILURE);
+    }
+    *out_bios_status = 0x90U; /* Printer selected & not busy */
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_esp32_prn_open(uint8_t lpt_index, void *user_data) {
+    mock_esp32_printer_t *mp = (mock_esp32_printer_t *)user_data;
+    (void)lpt_index;
+    if (mp != NULL) {
+        mp->open_calls += 1UL;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_esp32_prn_close(uint8_t lpt_index, void *user_data) {
+    mock_esp32_printer_t *mp = (mock_esp32_printer_t *)user_data;
+    (void)lpt_index;
+    if (mp != NULL) {
+        mp->close_calls += 1UL;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_esp32_prn_flush(uint8_t lpt_index, void *user_data) {
+    mock_esp32_printer_t *mp = (mock_esp32_printer_t *)user_data;
+    (void)lpt_index;
+    if (mp != NULL) {
+        mp->flush_calls += 1UL;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t mock_esp32_prn_bios_init(
+    uint8_t lpt_index,
+    uint8_t *out_bios_status,
+    void *user_data
+) {
+    (void)lpt_index;
+    (void)user_data;
+    if (out_bios_status != NULL) {
+        *out_bios_status = 0x90U;
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static olnk_esp32_server_t g_lpt_test_server;
+
+static void test_esp32_fxb_and_lpt_printer(void) {
+    olnk_transport_t dummy_tr;
+    olnk_storage_ops_t dummy_st;
+    olnk_esp32_server_cfg_t srv_cfg;
+    mock_esp32_printer_t mp;
+    olnk_printer_t prn;
+    uint16_t written = 0U;
+    uint8_t bios_st = 0U;
+    static const uint8_t lpt_payload[5] = {'H', 'E', 'L', 'L', 'O'};
+
+    olnk_fxb_header_t hdr;
+    olnk_fxb_header_t dec_hdr;
+    uint8_t fxb_buf[OLNK_FXB_HEADER_SIZE];
+    size_t fxb_len = 0U;
+
+    /* 1. olnk_esp32_server_set_printer() wiring and NULL safety */
+    memset(&dummy_tr, 0, sizeof(dummy_tr));
+    memset(&dummy_st, 0, sizeof(dummy_st));
+    olnk_esp32_server_cfg_default(&srv_cfg);
+    CHECK(olnk_esp32_server_init(&g_lpt_test_server, dummy_tr, dummy_st, &srv_cfg) == OLNK_OK,
+          "init esp32_server for LPT printer wiring test");
+
+    memset(&mp, 0, sizeof(mp));
+    mp.present[0] = true;
+    memset(&prn, 0, sizeof(prn));
+    prn.is_present = mock_esp32_prn_is_present;
+    prn.write = mock_esp32_prn_write;
+    prn.get_status = mock_esp32_prn_get_status;
+    prn.open = mock_esp32_prn_open;
+    prn.close = mock_esp32_prn_close;
+    prn.flush = mock_esp32_prn_flush;
+    prn.bios_init = mock_esp32_prn_bios_init;
+    prn.user_data = &mp;
+
+    /* NULL srv must be a safe no-op */
+    olnk_esp32_server_set_printer(NULL, prn);
+    olnk_esp32_server_set_printer(&g_lpt_test_server, prn);
+
+    CHECK(g_lpt_test_server.server.printer.user_data == &mp,
+          "esp32_server_set_printer wired printer.user_data");
+    CHECK(g_lpt_test_server.server.printer.is_present != NULL &&
+              g_lpt_test_server.server.printer.is_present(0U, g_lpt_test_server.server.printer.user_data),
+          "esp32_server LPT1 reports present");
+    CHECK(!g_lpt_test_server.server.printer.is_present(1U, g_lpt_test_server.server.printer.user_data),
+          "esp32_server LPT2 reports absent");
+    CHECK(g_lpt_test_server.server.printer.open(0U, g_lpt_test_server.server.printer.user_data) ==
+              OLNK_DOS_STATUS_DONE,
+          "esp32_server LPT1 open succeeds");
+    CHECK(g_lpt_test_server.server.printer.write(
+              0U,
+              lpt_payload,
+              (uint16_t)sizeof(lpt_payload),
+              &written,
+              g_lpt_test_server.server.printer.user_data
+          ) == OLNK_DOS_STATUS_DONE,
+          "esp32_server LPT1 write succeeds");
+    CHECK((written == 5U) && (mp.write_calls == 1UL) && (memcmp(mp.last_buf, lpt_payload, 5U) == 0),
+          "esp32_server LPT1 write forwarded exact payload");
+    CHECK(g_lpt_test_server.server.printer.get_status(
+              0U, &bios_st, g_lpt_test_server.server.printer.user_data
+          ) == OLNK_DOS_STATUS_DONE && (bios_st == 0x90U),
+          "esp32_server LPT1 get_status returns 0x90");
+    CHECK(g_lpt_test_server.server.printer.flush(0U, g_lpt_test_server.server.printer.user_data) ==
+              OLNK_DOS_STATUS_DONE,
+          "esp32_server LPT1 flush succeeds");
+    CHECK(g_lpt_test_server.server.printer.close(0U, g_lpt_test_server.server.printer.user_data) ==
+              OLNK_DOS_STATUS_DONE,
+          "esp32_server LPT1 close succeeds");
+    CHECK((mp.open_calls == 1UL) && (mp.flush_calls == 1UL) && (mp.close_calls == 1UL),
+          "esp32_server LPT1 lifecycle callbacks invoked once each");
+
+    /* 2. FXB /RCOPY header codec round-trip (init -> encode -> decode) */
+    memset(&hdr, 0, sizeof(hdr));
+    CHECK(olnk_fxb_init_header(
+              &hdr,
+              (uint8_t)OLNK_FXB_OP_OPEN_FILE,
+              "AUTOEXEC.BAT",
+              0x20U,
+              0x1234U,
+              0x5678U,
+              4096UL,
+              50U
+          ) == OLNK_OK,
+          "olnk_fxb_init_header succeeds");
+    CHECK(olnk_fxb_encode_header(&hdr, fxb_buf, sizeof(fxb_buf), &fxb_len) == OLNK_OK,
+          "olnk_fxb_encode_header succeeds");
+    CHECK(fxb_len == OLNK_FXB_HEADER_SIZE, "encoded FXB header is 183 bytes");
+
+    memset(&dec_hdr, 0, sizeof(dec_hdr));
+    CHECK(olnk_fxb_decode_header(fxb_buf, fxb_len, &dec_hdr) == OLNK_OK,
+          "olnk_fxb_decode_header succeeds");
+    CHECK((dec_hdr.op == (uint8_t)OLNK_FXB_OP_OPEN_FILE) &&
+              (dec_hdr.attr == 0x20U) &&
+              (dec_hdr.dos_time == 0x1234U) &&
+              (dec_hdr.dos_date == 0x5678U) &&
+              (dec_hdr.file_size == 4096UL) &&
+              (strcmp(dec_hdr.filename, "AUTOEXEC.BAT") == 0),
+          "decoded FXB header fields match original");
+}
+
 int main(void) {
     test_uart_hal();
     test_sd_block_hal();
     test_img_file_hal();
     test_e2e_client_esp32_server_loopback();
     test_esp32_client_and_vfs_loopback();
+    test_esp32_fxb_and_lpt_printer();
 
     printf("[test_esp32_hal] Passed: %d, Failed: %d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
