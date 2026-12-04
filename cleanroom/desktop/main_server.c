@@ -10,6 +10,9 @@
  *   --pipe <prefix>        86Box Named-Pipe (.in/.out) FIFO transport (macOS/Linux)
  *   --image <path>         Attach RAW FAT12/FAT16 or Fixed-Size VHD image (auto unit)
  *   --drive <L>:<path>     Attach image to explicit server drive letter A..Z
+ *   --lpt1 <path|->        Attach virtual LPT1 printer spooler (file append or stdout)
+ *   --lpt2 <path|->        Attach virtual LPT2 printer spooler (file append or stdout)
+ *   --lpt3 <path|->        Attach virtual LPT3 printer spooler (file append or stdout)
  *   --baud <rate>          Maximum negotiated baud rate (1200..115200, default 115200)
  *   --read-only            Expose all drives read-only (returns 0x8100 on writes)
  *   --burst                Allow Burst (no-echo) RX mode (default: Echo-Paced RX)
@@ -78,6 +81,171 @@ typedef struct {
     file_drive_slot_t slots[OLNK_MAX_DRIVES];
     uint8_t drive_count;
 } file_drive_set_t;
+
+/* =========================================================================
+ * Virtual LPT Printer Spooler Backend (File Append or stdout)
+ * ========================================================================= */
+
+typedef struct {
+    FILE *fp;
+    bool present;
+    bool is_stdout;
+} file_printer_port_t;
+
+typedef struct {
+    file_printer_port_t ports[OLNK_MAX_LPTS];
+} file_printer_set_t;
+
+static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, const char *path) {
+    file_printer_port_t *port;
+    if ((set == NULL) || (lpt_index >= OLNK_MAX_LPTS) || (path == NULL) || (path[0] == '\0')) {
+        return false;
+    }
+    port = &set->ports[lpt_index];
+    if (port->fp != NULL) {
+        if (!port->is_stdout) {
+            (void)fclose(port->fp);
+        }
+        port->fp = NULL;
+    }
+    if (strcmp(path, "-") == 0) {
+        port->fp = stdout;
+        port->is_stdout = true;
+        port->present = true;
+        fprintf(stderr, "[opensvr] Attached LPT%u -> stdout\n", (unsigned int)(lpt_index + 1U));
+        return true;
+    }
+    port->fp = fopen(path, "ab");
+    if (port->fp == NULL) {
+        fprintf(stderr, "[opensvr] ERROR: Cannot open LPT%u spool file '%s'\n",
+                (unsigned int)(lpt_index + 1U), path);
+        port->present = false;
+        return false;
+    }
+    port->is_stdout = false;
+    port->present = true;
+    fprintf(stderr, "[opensvr] Attached LPT%u -> %s (append)\n",
+            (unsigned int)(lpt_index + 1U), path);
+    return true;
+}
+
+static void file_printer_set_close(file_printer_set_t *set) {
+    size_t i;
+    if (set == NULL) {
+        return;
+    }
+    for (i = 0U; i < OLNK_MAX_LPTS; ++i) {
+        if (set->ports[i].fp != NULL) {
+            (void)fflush(set->ports[i].fp);
+            if (!set->ports[i].is_stdout) {
+                (void)fclose(set->ports[i].fp);
+            }
+            set->ports[i].fp = NULL;
+        }
+        set->ports[i].present = false;
+        set->ports[i].is_stdout = false;
+    }
+}
+
+static bool file_printer_is_present(uint8_t lpt_index, void *user_data) {
+    const file_printer_set_t *set = (const file_printer_set_t *)user_data;
+    return (set != NULL) && (lpt_index < OLNK_MAX_LPTS) && set->ports[lpt_index].present;
+}
+
+static uint16_t file_printer_write(
+    uint8_t lpt_index,
+    const uint8_t *data,
+    uint16_t len,
+    uint16_t *out_written,
+    void *user_data
+) {
+    file_printer_set_t *set = (file_printer_set_t *)user_data;
+    file_printer_port_t *port;
+    size_t nw;
+
+    if (out_written != NULL) {
+        *out_written = 0U;
+    }
+    if ((set == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !set->ports[lpt_index].present) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    port = &set->ports[lpt_index];
+    if (port->fp == NULL) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_DRIVE_NOT_READY);
+    }
+    if ((len == 0U) || (data == NULL)) {
+        return OLNK_DOS_STATUS_DONE;
+    }
+    nw = fwrite(data, 1U, (size_t)len, port->fp);
+    (void)fflush(port->fp);
+    if (out_written != NULL) {
+        *out_written = (uint16_t)nw;
+    }
+    if (nw != (size_t)len) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t file_printer_get_status(
+    uint8_t lpt_index,
+    uint8_t *out_bios_status,
+    void *user_data
+) {
+    const file_printer_set_t *set = (const file_printer_set_t *)user_data;
+    if ((set == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !set->ports[lpt_index].present) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    if (out_bios_status != NULL) {
+        *out_bios_status = 0x90U; /* Selected + Not Busy */
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t file_printer_open(uint8_t lpt_index, void *user_data) {
+    const file_printer_set_t *set = (const file_printer_set_t *)user_data;
+    if ((set == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !set->ports[lpt_index].present) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t file_printer_flush_or_close(uint8_t lpt_index, void *user_data) {
+    file_printer_set_t *set = (file_printer_set_t *)user_data;
+    if ((set == NULL) || (lpt_index >= OLNK_MAX_LPTS) || !set->ports[lpt_index].present) {
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
+    }
+    if (set->ports[lpt_index].fp != NULL) {
+        (void)fflush(set->ports[lpt_index].fp);
+    }
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t file_printer_bios_init(
+    uint8_t lpt_index,
+    uint8_t *out_bios_status,
+    void *user_data
+) {
+    uint16_t st = file_printer_flush_or_close(lpt_index, user_data);
+    if (((st & OLNK_DOS_STATUS_ERROR) == 0U) && (out_bios_status != NULL)) {
+        *out_bios_status = 0x90U;
+    }
+    return st;
+}
+
+static olnk_printer_t file_printer_set_ops(file_printer_set_t *set) {
+    olnk_printer_t p;
+    memset(&p, 0, sizeof(p));
+    p.is_present = file_printer_is_present;
+    p.write = file_printer_write;
+    p.get_status = file_printer_get_status;
+    p.open = file_printer_open;
+    p.close = file_printer_flush_or_close;
+    p.flush = file_printer_flush_or_close;
+    p.bios_init = file_printer_bios_init;
+    p.user_data = set;
+    return p;
+}
 
 static bool file_seek_sector(FILE *fp, uint32_t phys_lba) {
     uint64_t byte_off = (uint64_t)phys_lba * (uint64_t)OLNK_SECTOR_SIZE;
@@ -1039,7 +1207,8 @@ static int run_win32_server(
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
     bool verbose,
-    file_drive_set_t *drives
+    file_drive_set_t *drives,
+    file_printer_set_t *printers
 ) {
     static olnk_server_t srv;
     win32_hal_t hal;
@@ -1069,6 +1238,9 @@ static int run_win32_server(
     if (olnk_server_init(&srv, tr, file_drive_set_ops(drives)) != OLNK_OK) {
         win32_close_hal(&hal);
         return 1;
+    }
+    if (printers != NULL) {
+        olnk_server_set_printer(&srv, file_printer_set_ops(printers));
     }
     srv.link.max_baud_idx = max_baud_idx;
     srv.link.local_requires_echo = echo_mode;
@@ -1347,7 +1519,8 @@ static int run_posix_server(
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
     bool verbose,
-    file_drive_set_t *drives
+    file_drive_set_t *drives,
+    file_printer_set_t *printers
 ) {
     static olnk_server_t srv;
     posix_hal_t hal;
@@ -1380,6 +1553,9 @@ static int run_posix_server(
     if (olnk_server_init(&srv, tr, file_drive_set_ops(drives)) != OLNK_OK) {
         posix_close_hal(&hal);
         return 1;
+    }
+    if (printers != NULL) {
+        olnk_server_set_printer(&srv, file_printer_set_ops(printers));
     }
     srv.link.max_baud_idx = max_baud_idx;
     srv.link.local_requires_echo = echo_mode;
@@ -1654,6 +1830,9 @@ static void print_usage(void) {
     printf("  --image <path>       Attach RAW/VHD FAT12/FAT16 disk image (auto unit)\n");
     printf("  --dir <folder>       Share host folder as Virtual FAT16 drive (read-write + live refresh)\n");
     printf("  --drive <L>:<path>   Map image or folder to explicit server letter (e.g. C:~/dos_share)\n");
+    printf("  --lpt1 <path|->      Attach virtual LPT1 printer spooler (file append or '-' for stdout)\n");
+    printf("  --lpt2 <path|->      Attach virtual LPT2 printer spooler (file append or '-' for stdout)\n");
+    printf("  --lpt3 <path|->      Attach virtual LPT3 printer spooler (file append or '-' for stdout)\n");
     printf("  --label <name>       Optional DOS volume label for --dir shares (up to 11 chars)\n");
     printf("  --baud <rate>        Max negotiated baud (1200..115200, default 115200)\n");
     printf("  --read-only          Write-protect all attached drives (returns DOS error 0x8100)\n");
@@ -1665,13 +1844,16 @@ static void print_usage(void) {
 
 int main(int argc, char **argv) {
     static file_drive_set_t drives;
+    static file_printer_set_t printers;
     const char *port_path = NULL;
     const char *pipe_prefix = NULL;
     const char *volume_label = NULL;
+    const char *lpt_paths[OLNK_MAX_LPTS];
     const char *image_paths[OLNK_MAX_DRIVES];
     uint8_t image_units[OLNK_MAX_DRIVES];
     bool image_is_dir[OLNK_MAX_DRIVES];
     size_t image_count = 0U;
+    bool has_lpt = false;
     uint8_t next_auto_unit = 0U;
     uint32_t max_baud = 115200UL;
     uint8_t max_baud_idx = (uint8_t)OLNK_BAUD_115200;
@@ -1687,6 +1869,8 @@ int main(int argc, char **argv) {
     size_t k;
 
     memset(&drives, 0, sizeof(drives));
+    memset(&printers, 0, sizeof(printers));
+    memset(lpt_paths, 0, sizeof(lpt_paths));
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0) {
@@ -1721,6 +1905,15 @@ int main(int argc, char **argv) {
             }
         } else if ((strcmp(argv[i], "--label") == 0) && ((i + 1) < argc)) {
             volume_label = argv[++i];
+        } else if ((strcmp(argv[i], "--lpt1") == 0) && ((i + 1) < argc)) {
+            lpt_paths[0] = argv[++i];
+            has_lpt = true;
+        } else if ((strcmp(argv[i], "--lpt2") == 0) && ((i + 1) < argc)) {
+            lpt_paths[1] = argv[++i];
+            has_lpt = true;
+        } else if ((strcmp(argv[i], "--lpt3") == 0) && ((i + 1) < argc)) {
+            lpt_paths[2] = argv[++i];
+            has_lpt = true;
         } else if ((strcmp(argv[i], "--drive") == 0) && ((i + 1) < argc)) {
             const char *spec = argv[++i];
             if ((spec[0] != '\0') && (spec[1] == ':') && (spec[2] != '\0')) {
@@ -1806,9 +1999,18 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    if (image_count == 0U) {
-        fprintf(stderr, "[opensvr] ERROR: Attach at least one drive via --dir, --image, or --drive.\n");
+    if ((image_count == 0U) && !has_lpt) {
+        fprintf(stderr, "[opensvr] ERROR: Attach at least one drive (--dir/--image/--drive) or printer (--lpt1..3).\n");
         return 2;
+    }
+
+    for (k = 0U; k < OLNK_MAX_LPTS; ++k) {
+        if (lpt_paths[k] != NULL) {
+            if (!file_printer_attach(&printers, (uint8_t)k, lpt_paths[k])) {
+                file_printer_set_close(&printers);
+                return 1;
+            }
+        }
     }
 
     for (k = 0U; k < image_count; ++k) {
@@ -1817,6 +2019,7 @@ int main(int argc, char **argv) {
                       : file_drive_attach(&drives, image_units[k], image_paths[k], read_only);
         if (!ok) {
             file_drive_set_close(&drives);
+            file_printer_set_close(&printers);
             return 1;
         }
     }
@@ -1831,9 +2034,11 @@ int main(int argc, char **argv) {
             pace_us,
             idle_timeout_ms,
             verbose,
-            &drives
+            &drives,
+            &printers
         );
         file_drive_set_close(&drives);
+        file_printer_set_close(&printers);
         return rc;
     }
 #else
@@ -1846,9 +2051,11 @@ int main(int argc, char **argv) {
             pace_us,
             idle_timeout_ms,
             verbose,
-            &drives
+            &drives,
+            &printers
         );
         file_drive_set_close(&drives);
+        file_printer_set_close(&printers);
         return rc;
     }
 #endif
