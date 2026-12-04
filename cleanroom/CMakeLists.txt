@@ -100,4 +100,18 @@ if(OPENLNK_BUILD_TESTS)
         target_compile_options(test_esp32_hal PRIVATE -Wall -Wextra -Werror -pedantic)
     endif()
     add_test(NAME libopenlnk_esp32_hal COMMAND test_esp32_hal)
+
+    add_executable(test_vfat_dir
+        tests/test_vfat_dir.c
+        desktop/vfat_dir.c
+    )
+    target_include_directories(test_vfat_dir PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/desktop)
+    target_link_libraries(test_vfat_dir PRIVATE openlnk_static)
+    if(MSVC)
+        target_compile_options(test_vfat_dir PRIVATE /W4 /WX)
+        target_compile_definitions(test_vfat_dir PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(test_vfat_dir PRIVATE -Wall -Wextra -Werror -pedantic)
+    endif()
+    add_test(NAME libopenlnk_vfat_dir COMMAND test_vfat_dir)
 endif()

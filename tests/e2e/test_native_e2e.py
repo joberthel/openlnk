@@ -6,6 +6,8 @@ Uses Python 3 standard library only.
   * Test A: Named-pipe (--pipe <-> --peer-pipe) + Virtual FAT16 (--dir) E2E
   * Test B: Virtual PTY (--port <-> --port) serial termios E2E
   * Test C: Read-only (--read-only) enforcement E2E
+  * Test D: FAT write (--dir RW: mkdir -> put -> ls -> get -> rm) E2E
+  * Test E: --rcopy bootstrap + Burst-mode FXB transfer against mock DOS peer E2E
 - Windows (win32):
   * --version and --self-test verification for opensvr.exe and openlnk.exe
 """
@@ -298,6 +300,261 @@ def test_posix_read_only(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     print("[Test C] PASSED")
 
 
+def _crc16_genibus(data: bytes) -> int:
+    """Compute CRC-16/GENIBUS (poly 0x1021, init 0xFFFF, xorout 0xFFFF)."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc ^ 0xFFFF
+
+
+def test_posix_fat_write(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test D: FAT Write E2E (mkdir -> put -> ls -> get -> rm)."""
+    print("[Test D] FAT Write E2E (mkdir -> put -> ls -> get -> rm)...")
+    write_pipe = tmp_path / "write_pipe"
+    share_dir = tmp_path / "share"
+
+    upload_src = tmp_path / "upload_src.bin"
+    upload_bytes = bytes(((i * 53 + (i >> 5) * 19) ^ 0x5A) & 0xFF for i in range(5000))
+    upload_src.write_bytes(upload_bytes)
+
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(write_pipe), "--dir", str(share_dir), "--label", "WRTEST", "--baud", "115200"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for_fifos(write_pipe, svr)
+
+        run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "mkdir", "E2EDIR"])
+        run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "put", str(upload_src), "E2EDIR/UPLOAD.BIN"])
+
+        res_ls = run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "ls", "E2EDIR"])
+        if "UPLOAD.BIN" not in res_ls.stdout:
+            raise AssertionError(f"Expected 'UPLOAD.BIN' in E2EDIR ls stdout, got:\n{res_ls.stdout}")
+
+        up_back = tmp_path / "up_back.bin"
+        run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "get", "E2EDIR/UPLOAD.BIN", "-o", str(up_back)])
+        actual_back = up_back.read_bytes()
+        if actual_back != upload_bytes:
+            raise AssertionError(
+                f"E2EDIR/UPLOAD.BIN roundtrip mismatch: expected {len(upload_bytes)} B, got {len(actual_back)} B"
+            )
+
+        host_uploaded = share_dir / "E2EDIR" / "UPLOAD.BIN"
+        if not host_uploaded.is_file():
+            raise AssertionError(f"Expected uploaded file on host at {host_uploaded}")
+        if host_uploaded.read_bytes() != upload_bytes:
+            raise AssertionError(f"Host file {host_uploaded} contents do not match uploaded bytes")
+
+        run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "rm", "E2EDIR/UPLOAD.BIN"])
+        run_checked([str(openlnk), "--peer-pipe", str(write_pipe), "rm", "E2EDIR"])
+
+        if host_uploaded.exists():
+            raise AssertionError(f"Expected {host_uploaded} to be removed after rm")
+        if (share_dir / "E2EDIR").exists():
+            raise AssertionError(f"Expected {share_dir / 'E2EDIR'} to be removed after rm")
+    finally:
+        stop_server(svr)
+
+    print("[Test D] PASSED")
+
+
+def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
+    """Test E: --rcopy E2E against Python Mock DOS Peer."""
+    print("[Test E] --rcopy E2E against Mock DOS Peer...")
+    rcopy_pipe = tmp_path / "rcopy_pipe"
+    fake_fxb = tmp_path / "fake_fxb.com"
+    rcopy_src = tmp_path / "RCOPYTST.TXT"
+
+    # 256-byte fake FXB.COM with NO 0x1A (Ctrl-Z) bytes
+    fake_fxb_bytes = bytes((0x90 if (i & 0xFF) == 0x1A else (i & 0xFF)) for i in range(256))
+    assert 0x1A not in fake_fxb_bytes
+    fake_fxb.write_bytes(fake_fxb_bytes)
+
+    # > 2048 B sample payload to exercise multi-chunk FXB_DATA transfer
+    rcopy_payload = (b"OpenLNK /RCOPY E2E payload line 0123456789ABCDEF!\r\n" * 64)
+    rcopy_src.write_bytes(rcopy_payload)
+
+    peer_errors: list[BaseException] = []
+    reconstructed_files: dict[str, bytes] = {}
+
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(rcopy_pipe), "--rcopy", str(fake_fxb), str(rcopy_src)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def _mock_dos_peer() -> None:
+        fd_in = -1
+        fd_out = -1
+        rx_buf = bytearray()
+        deadline = time.monotonic() + CMD_TIMEOUT_S
+
+        def _fill_buf(min_bytes: int = 1) -> None:
+            while len(rx_buf) < min_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Mock DOS peer timed out waiting for bytes from opensvr")
+                readable, _, _ = select.select([fd_in], [], [], min(0.05, remaining))
+                if not readable:
+                    continue
+                try:
+                    chunk = os.read(fd_in, 4096)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        continue
+                    raise
+                if chunk:
+                    rx_buf.extend(chunk)
+
+        def _read_exact(n: int) -> bytes:
+            _fill_buf(n)
+            out = bytes(rx_buf[:n])
+            del rx_buf[:n]
+            return out
+
+        def _read_until(marker: bytes) -> bytes:
+            while True:
+                idx = rx_buf.find(marker)
+                if idx != -1:
+                    end = idx + len(marker)
+                    out = bytes(rx_buf[:end])
+                    del rx_buf[:end]
+                    return out
+                _fill_buf(len(rx_buf) + 1)
+
+        def _write_all(data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Mock DOS peer timed out writing to opensvr")
+                try:
+                    written = os.write(fd_out, view)
+                    view = view[written:]
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        time.sleep(0.002)
+                        continue
+                    raise
+
+        try:
+            wait_for_fifos(rcopy_pipe, svr)
+            fd_in = os.open(f"{rcopy_pipe}.in", os.O_RDWR | os.O_NONBLOCK)
+            fd_out = os.open(f"{rcopy_pipe}.out", os.O_RDWR | os.O_NONBLOCK)
+
+            # Phase 1: COMMAND.COM bootstrap
+            _read_until(b"\x03")
+            _write_all(b"C:\\>")
+
+            _read_until(b"echo Loading bootstrap > CON\r")
+            _write_all(b"\r\nLoading bootstrap\r\nC:\\>")
+
+            _read_until(b"COPY COM1: FXB.COM\r")
+            _write_all(b"\r\n")
+
+            copied = _read_until(b"\x1A")
+            if copied[:-1] != fake_fxb_bytes:
+                raise AssertionError(
+                    f"FXB.COM stream mismatch: expected {len(fake_fxb_bytes)} B, got {len(copied) - 1} B"
+                )
+            _write_all(b"        1 file(s) copied.\r\nC:\\>")
+
+            _read_until(b"fxb\r")
+            _write_all(b"\r\n")
+
+            # Phase 2: FXB.COM Burst-mode CRC-16/GENIBUS receiver
+            current_name: str | None = None
+            current_data = bytearray()
+            while True:
+                hdr = _read_exact(1)[0]
+                _write_all(bytes([(~hdr) & 0xFB]))
+
+                if hdr & 0x80:
+                    len_raw = _read_exact(1)
+                    payload_len = len_raw[0]
+                else:
+                    len_raw = _read_exact(2)
+                    payload_len = int.from_bytes(len_raw, "little")
+
+                payload = _read_exact(payload_len)
+                crc_be = _read_exact(2)
+                expected_crc = _crc16_genibus(len_raw + payload)
+                actual_crc = int.from_bytes(crc_be, "big")
+                if actual_crc != expected_crc:
+                    raise AssertionError(
+                        f"FXB CRC mismatch: got 0x{actual_crc:04X}, expected 0x{expected_crc:04X}"
+                    )
+                _write_all(bytes([hdr]))
+
+                op = payload[0]
+                if op == 0x05:  # FXB_PING
+                    continue
+                if op == 0x01:  # FXB_OPEN
+                    current_name = payload[170:183].split(b"\x00", 1)[0].decode("ascii")
+                    current_data = bytearray()
+                elif op == 0x02:  # FXB_DATA
+                    chunk_len = int.from_bytes(payload[183:185], "little")
+                    current_data.extend(payload[185 : 185 + chunk_len])
+                elif op == 0x03:  # FXB_CLOSE
+                    if current_name is None:
+                        raise AssertionError("Received FXB_CLOSE without FXB_OPEN")
+                    reconstructed_files[current_name] = bytes(current_data)
+                    current_name = None
+                elif op == 0x04:  # FXB_DONE
+                    break
+                else:
+                    raise AssertionError(f"Unexpected FXB opcode: 0x{op:02X}")
+
+            # Phase 3: Restore console via CTTY CON
+            _write_all(b"C:\\>")
+            _read_until(b"ctty con\r")
+            _write_all(b"\r\n")
+        except BaseException as exc:
+            peer_errors.append(exc)
+        finally:
+            for fd in (fd_in, fd_out):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    peer_thread = threading.Thread(target=_mock_dos_peer, daemon=True)
+    peer_thread.start()
+
+    try:
+        stdout, stderr = svr.communicate(timeout=CMD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        stop_server(svr)
+        peer_thread.join(timeout=2.0)
+        raise AssertionError("opensvr --rcopy timed out")
+
+    peer_thread.join(timeout=2.0)
+    if peer_errors:
+        raise AssertionError(f"Mock DOS peer failed: {peer_errors[0]!r}")
+    if svr.returncode != 0:
+        raise AssertionError(
+            f"opensvr --rcopy failed (rc={svr.returncode})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        )
+
+    actual_rcopy = reconstructed_files.get("RCOPYTST.TXT")
+    if actual_rcopy != rcopy_payload:
+        raise AssertionError(
+            f"RCOPYTST.TXT mismatch: got {len(actual_rcopy) if actual_rcopy is not None else 'missing'}, "
+            f"expected {len(rcopy_payload)} B (keys={list(reconstructed_files.keys())})"
+        )
+
+    print("[Test E] PASSED")
+
+
 def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -305,6 +562,8 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_posix_named_pipe(opensvr, openlnk, tmp_path, hello_bytes, nested_bytes)
         test_posix_pty_serial(opensvr, openlnk, tmp_path, hello_bytes)
         test_posix_read_only(opensvr, openlnk, tmp_path)
+        test_posix_fat_write(opensvr, openlnk, tmp_path)
+        test_posix_rcopy(opensvr, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:
