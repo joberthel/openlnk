@@ -493,6 +493,15 @@ olnk_status_t olnk_esp32_server_init(
 );
 
 /**
+ * Configure optional LPT / BIOS printer redirection callbacks on the underlying
+ * server engine (0..OLNK_MAX_LPTS-1). Safe no-op if srv is NULL.
+ */
+void olnk_esp32_server_set_printer(
+    olnk_esp32_server_t *srv,
+    olnk_printer_t printer
+);
+
+/**
  * Execute one poll/dispatch/monotonic-timer step.
  * Suitable for cooperative loops (e.g. Arduino loop()) or deterministic tests.
  */

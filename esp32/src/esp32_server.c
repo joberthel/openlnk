@@ -121,6 +121,16 @@ olnk_status_t olnk_esp32_server_init(
     return OLNK_OK;
 }
 
+void olnk_esp32_server_set_printer(
+    olnk_esp32_server_t *srv,
+    olnk_printer_t printer
+) {
+    if (srv == NULL) {
+        return;
+    }
+    olnk_server_set_printer(&srv->server, printer);
+}
+
 olnk_status_t olnk_esp32_server_step(
     olnk_esp32_server_t *esrv,
     uint32_t poll_timeout_ms
