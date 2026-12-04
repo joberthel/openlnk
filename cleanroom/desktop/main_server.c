@@ -1848,7 +1848,7 @@ int main(int argc, char **argv) {
     const char *port_path = NULL;
     const char *pipe_prefix = NULL;
     const char *volume_label = NULL;
-    const char *lpt_paths[OLNK_MAX_LPTS];
+    const char *lpt_paths[OLNK_MAX_LPTS] = { NULL, NULL, NULL };
     const char *image_paths[OLNK_MAX_DRIVES];
     uint8_t image_units[OLNK_MAX_DRIVES];
     bool image_is_dir[OLNK_MAX_DRIVES];
@@ -1870,7 +1870,6 @@ int main(int argc, char **argv) {
 
     memset(&drives, 0, sizeof(drives));
     memset(&printers, 0, sizeof(printers));
-    memset(lpt_paths, 0, sizeof(lpt_paths));
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0) {

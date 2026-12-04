@@ -80,7 +80,7 @@ $(BUILD_DIR)/storage_mem.obj: ../src/storage_mem.c
 	$(CC) $(CFLAGS) -fo=$@ ../src/storage_mem.c
 
 $(BUILD_DIR)/server.obj: ../src/server.c
-	$(CC) $(CFLAGS) -fo=$@ ../src/server.c
+	$(CC) $(CFLAGS) -DOLNK_NO_PRINTER=1 -fo=$@ ../src/server.c
 
 $(BUILD_DIR)/client.obj: ../src/client.c
 	$(CC) $(CFLAGS) -fo=$@ ../src/client.c
