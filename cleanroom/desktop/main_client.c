@@ -1269,6 +1269,58 @@ static bool fat_write_dirent(
     return true;
 }
 
+static bool is_valid_83_char(unsigned char c) {
+    if ((c <= 0x20U) || (c == 0x7FU)) {
+        return false;
+    }
+    switch (c) {
+        case '"': case '*': case '+': case ',':
+        case '.': case '/': case ':': case ';':
+        case '<': case '=': case '>': case '?':
+        case '[': case '\\': case ']': case '|':
+            return false;
+        default:
+            return true;
+    }
+}
+
+static bool validate_83_name(const char *leaf) {
+    size_t base_len = 0U;
+    size_t ext_len = 0U;
+    const char *p = leaf;
+
+    if ((p == NULL) || (p[0] == '\0')) {
+        return false;
+    }
+    while ((*p != '\0') && (*p != '.')) {
+        if (!is_valid_83_char((unsigned char)*p)) {
+            return false;
+        }
+        base_len += 1U;
+        if (base_len > 8U) {
+            return false;
+        }
+        ++p;
+    }
+    if (base_len == 0U) {
+        return false;
+    }
+    if (*p == '.') {
+        ++p;
+        while (*p != '\0') {
+            if (!is_valid_83_char((unsigned char)*p)) {
+                return false;
+            }
+            ext_len += 1U;
+            if (ext_len > 3U) {
+                return false;
+            }
+            ++p;
+        }
+    }
+    return true;
+}
+
 static bool resolve_parent_dir(
     olnk_client_t *cli,
     remote_fat_vol_t *vol,
@@ -1323,7 +1375,7 @@ static bool resolve_parent_dir(
         *out_parent_cluster = parent_ent.start_cluster;
     }
 
-    if ((leaf[0] == '\0') || (strcmp(leaf, ".") == 0) || (strcmp(leaf, "..") == 0)) {
+    if (!validate_83_name(leaf)) {
         return false;
     }
 
@@ -1696,13 +1748,23 @@ static bool fat_put_impl(
             fprintf(stderr, "[openlnk] ERROR: Cannot overwrite directory: %s\n", remote_path);
             return false;
         }
+        slot_lba = existing.entry_lba;
+        slot_off = existing.entry_off;
         if (existing.start_cluster >= 2U) {
+            /* Clear directory entry cluster/size before freeing chain to avoid dangling links */
+            memset(ent32, 0, sizeof(ent32));
+            memcpy(&ent32[0], pat83, 11U);
+            ent32[11] = 0x20U;
+            fat_encode_now(&dtime, &ddate);
+            olnk_write_u16_le(&ent32[22], dtime);
+            olnk_write_u16_le(&ent32[24], ddate);
+            if (!fat_write_dirent(cli, &vol, slot_lba, slot_off, ent32)) {
+                return false;
+            }
             if (!remote_fat_free_chain(cli, &vol, existing.start_cluster)) {
                 return false;
             }
         }
-        slot_lba = existing.entry_lba;
-        slot_off = existing.entry_off;
     } else {
         if (!fat_find_free_dirent_slot(cli, &vol, parent_cluster, &slot_lba, &slot_off)) {
             return false;
@@ -1833,6 +1895,11 @@ static int cmd_put(
     if ((fseek(fp, 0L, SEEK_END) != 0) || ((sz = ftell(fp)) < 0L)) {
         fclose(fp);
         fprintf(stderr, "[openlnk] ERROR: Cannot determine size of '%s'\n", local_path);
+        return 1;
+    }
+    if ((unsigned long)sz > 0xFFFFFFFFUL) {
+        fclose(fp);
+        fprintf(stderr, "[openlnk] ERROR: File too large for FAT12/FAT16: '%s'\n", local_path);
         return 1;
     }
     rewind(fp);
@@ -2250,6 +2317,29 @@ static int run_self_test(void) {
         fprintf(stderr, "openlnk self-test FAIL: get SUBDIR/TEST.BIN byte-exact\n");
         return 15;
     }
+    /* Verify overwrite with smaller payload & byte-exact readback */
+    for (i = 0U; i < 200U; ++i) {
+        fat_tx[i] = (uint8_t)((i * 19U + 5U) & 0xFFU);
+    }
+    if (!fat_put_bytes(&cli, 0U, fat_tx, 200UL, "SUBDIR/TEST.BIN")) {
+        fprintf(stderr, "openlnk self-test FAIL: overwrite SUBDIR/TEST.BIN\n");
+        return 15;
+    }
+    memset(fat_rx, 0, sizeof(fat_rx));
+    if (!fat_get_bytes(&cli, 0U, "SUBDIR/TEST.BIN", fat_rx, (uint32_t)sizeof(fat_rx), &rx_size) ||
+        (rx_size != 200UL) ||
+        (memcmp(fat_tx, fat_rx, 200U) != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: get overwritten SUBDIR/TEST.BIN\n");
+        return 15;
+    }
+    /* Verify invalid 8.3 names are rejected */
+    if (fat_put_bytes(&cli, 0U, fat_tx, 10UL, ".BAD") ||
+        fat_put_bytes(&cli, 0U, fat_tx, 10UL, "TOOLONGNAME.TXT") ||
+        fat_put_bytes(&cli, 0U, fat_tx, 10UL, "BAD*NAME.TXT") ||
+        fat_put_bytes(&cli, 0U, fat_tx, 10UL, "A.B.C")) {
+        fprintf(stderr, "openlnk self-test FAIL: invalid 8.3 name accepted\n");
+        return 15;
+    }
     if (cmd_rm(&cli, 0U, "SUBDIR/TEST.BIN") != 0) {
         fprintf(stderr, "openlnk self-test FAIL: rm SUBDIR/TEST.BIN\n");
         return 16;
@@ -2274,8 +2364,6 @@ static int run_self_test(void) {
     );
     return 0;
 }
-
-#if !defined(_WIN32)
 
 static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
     char line[256];
