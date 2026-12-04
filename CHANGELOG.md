@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0](https://github.com/joberthel/openlnk/compare/v0.3.2...v0.4.0) (2026-12-04)
+
+
+### Features
+
+* **client:** add FAT12/FAT16 put/mkdir/rm commands and ESP32 C11 bundle CI ([#9](https://github.com/joberthel/openlnk/issues/9)) ([21a8299](https://github.com/joberthel/openlnk/commit/21a8299bda1ab0a4b4920e6313891c2a9bbb150c))
+* **dos:** add clean-room 16-bit DOS FXB.COM bootstrap receiver ([#11](https://github.com/joberthel/openlnk/issues/11)) ([5a80e63](https://github.com/joberthel/openlnk/commit/5a80e639c54bc9dca7c0cf150140c9d14d98edae))
+* **esp32:** integrate FXB RCOPY core and LPT printer callback ([#14](https://github.com/joberthel/openlnk/issues/14)) ([0e458b0](https://github.com/joberthel/openlnk/commit/0e458b0d160fcf575bafad72fa05808865fc225a))
+* **lpt:** implement LPT and BIOS printer redirection across libopenlnk and opensvr ([#10](https://github.com/joberthel/openlnk/issues/10)) ([a72cdc5](https://github.com/joberthel/openlnk/commit/a72cdc50d44b237fbb3b076237707dfc0a083847))
+* **rcopy:** add /RCOPY FXB protocol core, host sender, and opensvr --rcopy ([#8](https://github.com/joberthel/openlnk/issues/8)) ([f6750a9](https://github.com/joberthel/openlnk/commit/f6750a96b2ca51886f6cbd787ab2b9805f342471))
+* **win32:** add native Windows serial and Virtual FAT16 support ([#7](https://github.com/joberthel/openlnk/issues/7)) ([8d36b53](https://github.com/joberthel/openlnk/commit/8d36b534c936bd33b73c13a5e56b48b32ed72043))
+* **win32:** enable opensvr --rcopy over Win32 COM ports ([#16](https://github.com/joberthel/openlnk/issues/16)) ([011eb55](https://github.com/joberthel/openlnk/commit/011eb55421232e511a11b53a882e9e4cbf611a68))
+
+
+### Bug Fixes
+
+* **esp32:** use -std=gnu11 in pio_build.py for ESP-IDF 5.x RISC-V headers ([56a828b](https://github.com/joberthel/openlnk/commit/56a828ba80fd4eb7088ee82bbaa0a5402bc8a708))
+
 ## [0.3.2](https://github.com/joberthel/openlnk/compare/v0.3.1...v0.3.2) (2026-11-27)
 
 

@@ -1,6 +1,6 @@
 {
   "name": "openlnk",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "OpenLNK (libopenlnk): clean-room allocation-free C99 MS-DOS INTERLNK/INTERSVR serial/SD block server library",
   "keywords": [
     "openlnk",
