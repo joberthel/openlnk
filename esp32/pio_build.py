@@ -26,8 +26,9 @@ cleanroom_root = os.path.abspath(os.path.join(lib_dir, "..", "cleanroom"))
 cleanroom_inc = os.path.join(cleanroom_root, "include")
 cleanroom_src = os.path.join(cleanroom_root, "src")
 
-# Apply C99 only to C files so C++ sketches (.cpp/.ino) compile cleanly.
-env.Append(CFLAGS=["-std=c99"])  # noqa: F821
+# Apply GNU C11 to C files so ESP-IDF 5.x RISC-V headers (asm, _Static_assert)
+# and C++ sketches (.cpp/.ino) both compile cleanly.
+env.Append(CFLAGS=["-std=gnu11"])  # noqa: F821
 
 if (not os.path.isdir(bundled_core_dir)) and os.path.isdir(cleanroom_inc) and os.path.isdir(cleanroom_src):
     env.Append(CPPPATH=[cleanroom_inc])  # noqa: F821
