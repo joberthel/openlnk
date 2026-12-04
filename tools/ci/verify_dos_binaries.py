@@ -27,6 +27,7 @@ EXE_BUDGETS: tuple[tuple[str, str, int], ...] = (
 
 SYS_MAX_DISK_BYTES = 16896
 SYS_MAX_RESIDENT_BYTES = 14848
+FXB_COM_MAX_BYTES = 2048
 
 
 def verify_dos_binaries(build_dir: Path) -> list[str]:
@@ -117,6 +118,27 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
         f"discarded_init={discarded} B, attr=0x{attr:04X}, "
         f"strat=0x{strat:04X}, intr=0x{intr:04X}, sig={sig!r}"
     )
+
+    fxb_path = build_dir / "FXB.COM"
+    if fxb_path.is_file():
+        fxb_data = fxb_path.read_bytes()
+        fxb_sz = len(fxb_data)
+        if fxb_sz == 0:
+            raise AssertionError(f"FXB.COM is empty: {fxb_path}")
+        if fxb_sz > FXB_COM_MAX_BYTES:
+            raise AssertionError(
+                f"{fxb_path} ({fxb_sz} B) exceeds size budget ({FXB_COM_MAX_BYTES} B)"
+            )
+        ctrl_z_offsets = [f"0x{idx:04X}" for idx, byte in enumerate(fxb_data) if byte == 0x1A]
+        if ctrl_z_offsets:
+            raise AssertionError(
+                f"{fxb_path} contains forbidden 0x1A (Ctrl-Z) byte(s) at offset(s): "
+                + ", ".join(ctrl_z_offsets[:8])
+            )
+        summary.append(
+            f"Verified FXB.COM: {fxb_sz} B <= {FXB_COM_MAX_BYTES} B, zero 0x1A bytes"
+        )
+
     return summary
 
 
