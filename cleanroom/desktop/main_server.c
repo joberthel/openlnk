@@ -39,7 +39,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <signal.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -76,10 +82,7 @@ static bool file_seek_sector(FILE *fp, uint32_t phys_lba) {
 #if !defined(_WIN32)
     return fseeko(fp, (off_t)byte_off, SEEK_SET) == 0;
 #else
-    if (byte_off > 0x7FFFFFFFULL) {
-        return false;
-    }
-    return fseek(fp, (long)byte_off, SEEK_SET) == 0;
+    return _fseeki64(fp, (__int64)byte_off, SEEK_SET) == 0;
 #endif
 }
 
@@ -92,12 +95,12 @@ static uint64_t file_get_size(FILE *fp) {
     sz = ftello(fp);
     return (sz > 0) ? (uint64_t)sz : 0ULL;
 #else
-    long sz;
-    if (fseek(fp, 0L, SEEK_END) != 0) {
+    __int64 sz;
+    if (_fseeki64(fp, 0LL, SEEK_END) != 0) {
         return 0ULL;
     }
-    sz = ftell(fp);
-    return (sz > 0L) ? (uint64_t)sz : 0ULL;
+    sz = _ftelli64(fp);
+    return (sz > 0LL) ? (uint64_t)sz : 0ULL;
 #endif
 }
 
@@ -308,8 +311,11 @@ static bool file_drive_path_is_dir(const char *path) {
     struct stat st;
     return (path != NULL) && (stat(path, &st) == 0) && S_ISDIR(st.st_mode);
 #else
-    (void)path;
-    return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if ((path == NULL) || (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad))) {
+        return false;
+    }
+    return (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0UL;
 #endif
 }
 
@@ -328,7 +334,6 @@ static void file_drive_set_close(file_drive_set_t *set) {
     }
 }
 
-#if !defined(_WIN32)
 static uint8_t fset_drive_count(void *ud) {
     const file_drive_set_t *set = (const file_drive_set_t *)ud;
     return (set != NULL) ? set->drive_count : 0U;
@@ -522,7 +527,6 @@ static olnk_storage_ops_t file_drive_set_ops(file_drive_set_t *set) {
     ops.user_data = set;
     return ops;
 }
-#endif /* !_WIN32 */
 
 /* =========================================================================
  * Self-Test: Full In-Memory Loopback (Sync, Baud, Echo, Multi-Frag, Errors)
@@ -811,10 +815,8 @@ static int run_self_test(void) {
 }
 
 /* =========================================================================
- * POSIX Serial (termios) & 86Box Named Pipe (.in/.out FIFO) Transports
+ * Desktop Serial & 86Box Named Pipe Transports (POSIX & Win32)
  * ========================================================================= */
-
-#if !defined(_WIN32)
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
@@ -822,6 +824,304 @@ static void handle_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
 }
+
+static uint64_t monotonic_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timeval tv;
+    (void)gettimeofday(&tv, NULL);
+    return ((uint64_t)tv.tv_sec * 1000ULL) + ((uint64_t)tv.tv_usec / 1000ULL);
+#endif
+}
+
+static void on_verbose_event(const char *name, uint32_t a1, uint32_t a2, void *ud) {
+    (void)ud;
+    fprintf(stderr, "[opensvr] event=%s arg1=%lu (0x%lX) arg2=%lu\n",
+            name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
+}
+
+#if defined(_WIN32)
+
+typedef struct {
+    HANDLE h;
+    uint32_t last_rx_timeout_ms;
+    uint32_t last_tx_timeout_ms;
+    bool timeouts_valid;
+} win32_hal_t;
+
+static bool win32_normalize_com_port(const char *port_path, char *out, size_t out_cap) {
+    size_t len;
+    int n;
+
+    if ((port_path == NULL) || (port_path[0] == '\0') || (out == NULL) || (out_cap < 8U)) {
+        return false;
+    }
+    if ((strncmp(port_path, "\\\\.\\", 4) == 0) || (strncmp(port_path, "\\\\?\\", 4) == 0)) {
+        len = strlen(port_path);
+        if (len >= out_cap) {
+            return false;
+        }
+        memcpy(out, port_path, len + 1U);
+        return true;
+    }
+    if ((strchr(port_path, '\\') == NULL) && (strchr(port_path, '/') == NULL)) {
+        char base[128];
+        len = strlen(port_path);
+        if (len >= sizeof(base)) {
+            return false;
+        }
+        memcpy(base, port_path, len + 1U);
+        if ((len > 0U) && (base[len - 1U] == ':')) {
+            base[len - 1U] = '\0';
+        }
+        n = snprintf(out, out_cap, "\\\\.\\%s", base);
+        return (n > 0) && ((size_t)n < out_cap);
+    }
+    len = strlen(port_path);
+    if (len >= out_cap) {
+        return false;
+    }
+    memcpy(out, port_path, len + 1U);
+    return true;
+}
+
+static bool win32_serial_configure(HANDLE h, uint32_t bps) {
+    DCB dcb;
+    memset(&dcb, 0, sizeof(dcb));
+    dcb.DCBlength = (DWORD)sizeof(dcb);
+    if (!GetCommState(h, &dcb)) {
+        return false;
+    }
+    dcb.BaudRate = (DWORD)bps;
+    dcb.ByteSize = 8U;
+    dcb.Parity = NOPARITY;
+    dcb.StopBits = ONESTOPBIT;
+    dcb.fBinary = TRUE;
+    dcb.fParity = FALSE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    dcb.fDsrSensitivity = FALSE;
+    dcb.fTXContinueOnXoff = TRUE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fErrorChar = FALSE;
+    dcb.fNull = FALSE;
+    dcb.fRtsControl = RTS_CONTROL_ENABLE;
+    dcb.fAbortOnError = FALSE;
+    return SetCommState(h, &dcb) != 0;
+}
+
+static bool win32_update_timeouts(win32_hal_t *hal, uint32_t rx_timeout_ms, uint32_t tx_timeout_ms) {
+    COMMTIMEOUTS cto;
+    if (hal->timeouts_valid &&
+        (hal->last_rx_timeout_ms == rx_timeout_ms) &&
+        (hal->last_tx_timeout_ms == tx_timeout_ms)) {
+        return true;
+    }
+    memset(&cto, 0, sizeof(cto));
+    if (rx_timeout_ms == 0UL) {
+        cto.ReadIntervalTimeout = MAXDWORD;
+        cto.ReadTotalTimeoutMultiplier = 0UL;
+        cto.ReadTotalTimeoutConstant = 0UL;
+    } else {
+        DWORD rx_ms = (rx_timeout_ms >= 0xFFFFFFFEUL) ? 0xFFFFFFFEUL : (DWORD)rx_timeout_ms;
+        cto.ReadIntervalTimeout = MAXDWORD;
+        cto.ReadTotalTimeoutMultiplier = MAXDWORD;
+        cto.ReadTotalTimeoutConstant = rx_ms;
+    }
+    cto.WriteTotalTimeoutMultiplier = 0UL;
+    cto.WriteTotalTimeoutConstant = (tx_timeout_ms == 0UL) ? 1UL : (DWORD)tx_timeout_ms;
+    if (!SetCommTimeouts(hal->h, &cto)) {
+        return false;
+    }
+    hal->last_rx_timeout_ms = rx_timeout_ms;
+    hal->last_tx_timeout_ms = tx_timeout_ms;
+    hal->timeouts_valid = true;
+    return true;
+}
+
+static bool win32_hal_set_baud(uint32_t baudrate, void *ud) {
+    win32_hal_t *hal = (win32_hal_t *)ud;
+    (void)FlushFileBuffers(hal->h);
+    return win32_serial_configure(hal->h, baudrate);
+}
+
+static int win32_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    win32_hal_t *hal = (win32_hal_t *)ud;
+    DWORD got = 0UL;
+    DWORD want = (len > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)len;
+    if (!win32_update_timeouts(hal, timeout_ms, hal->last_tx_timeout_ms)) {
+        return -1;
+    }
+    if (!ReadFile(hal->h, buf, want, &got, NULL)) {
+        return -1;
+    }
+    return (int)got;
+}
+
+static int win32_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    win32_hal_t *hal = (win32_hal_t *)ud;
+    size_t sent = 0U;
+    if (!win32_update_timeouts(hal, hal->last_rx_timeout_ms, timeout_ms)) {
+        return -1;
+    }
+    while (sent < len) {
+        DWORD chunk = ((len - sent) > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)(len - sent);
+        DWORD wrote = 0UL;
+        if (!WriteFile(hal->h, &buf[sent], chunk, &wrote, NULL)) {
+            return -1;
+        }
+        if (wrote == 0UL) {
+            return (sent > 0U) ? (int)sent : 0;
+        }
+        sent += (size_t)wrote;
+    }
+    return (int)sent;
+}
+
+static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
+    char norm[256];
+    HANDLE h;
+
+    if (!win32_normalize_com_port(port_path, norm, sizeof(norm))) {
+        fprintf(stderr, "[opensvr] ERROR: Invalid serial port '%s'\n",
+                (port_path != NULL) ? port_path : "");
+        return false;
+    }
+    h = CreateFileA(
+        norm,
+        GENERIC_READ | GENERIC_WRITE,
+        0UL,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[opensvr] ERROR: CreateFileA(%s) failed (err=%lu)\n",
+                norm, (unsigned long)GetLastError());
+        return false;
+    }
+    (void)SetupComm(h, 4096UL, 4096UL);
+    if (!win32_serial_configure(h, 9600UL)) {
+        fprintf(stderr, "[opensvr] ERROR: SetCommState(%s) failed (err=%lu)\n",
+                norm, (unsigned long)GetLastError());
+        CloseHandle(h);
+        return false;
+    }
+    (void)PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR | PURGE_RXABORT | PURGE_TXABORT);
+
+    hal->h = h;
+    hal->last_rx_timeout_ms = 20UL;
+    hal->last_tx_timeout_ms = 1000UL;
+    hal->timeouts_valid = false;
+    (void)win32_update_timeouts(hal, 20UL, 1000UL);
+    fprintf(stderr, "[opensvr] Listening on serial port: %s (initial 9600 8N1)\n", norm);
+    return true;
+}
+
+static void win32_close_hal(win32_hal_t *hal) {
+    if (hal->h != INVALID_HANDLE_VALUE) {
+        CloseHandle(hal->h);
+        hal->h = INVALID_HANDLE_VALUE;
+    }
+}
+
+static int run_win32_server(
+    const char *port_path,
+    const char *pipe_prefix,
+    uint8_t max_baud_idx,
+    bool echo_mode,
+    uint32_t pace_us,
+    uint32_t idle_timeout_ms,
+    bool verbose,
+    file_drive_set_t *drives
+) {
+    static olnk_server_t srv;
+    win32_hal_t hal;
+    olnk_transport_t tr;
+    uint64_t last_ms;
+
+    (void)pace_us;
+    if (pipe_prefix != NULL) {
+        fprintf(stderr, "[opensvr] --pipe mode is POSIX-only (Linux/macOS); use --port COMx on Windows.\n");
+        return 1;
+    }
+    if (port_path == NULL) {
+        fprintf(stderr, "[opensvr] ERROR: Specify --port <COMx>.\n");
+        return 2;
+    }
+
+    hal.h = INVALID_HANDLE_VALUE;
+    if (!win32_open_serial(port_path, &hal)) {
+        return 1;
+    }
+
+    tr.read = win32_hal_read;
+    tr.write = win32_hal_write;
+    tr.set_baud = win32_hal_set_baud;
+    tr.user_data = &hal;
+
+    if (olnk_server_init(&srv, tr, file_drive_set_ops(drives)) != OLNK_OK) {
+        win32_close_hal(&hal);
+        return 1;
+    }
+    srv.link.max_baud_idx = max_baud_idx;
+    srv.link.local_requires_echo = echo_mode;
+    srv.idle_disconnect_ms = idle_timeout_ms;
+    if (verbose) {
+        olnk_server_set_event_callback(&srv, on_verbose_event, NULL);
+    }
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    fprintf(
+        stderr,
+        "[opensvr] Ready: max_baud=%lu bps, pacing=%s, drives=%u (Ctrl-C to stop)\n",
+        (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
+        echo_mode ? "echo" : "burst",
+        (unsigned int)drives->drive_count
+    );
+
+    last_ms = monotonic_ms();
+    while (!g_stop_requested) {
+        uint8_t buf[64];
+        int n = win32_hal_read(buf, sizeof(buf), 20U, &hal);
+        uint64_t now_ms = monotonic_ms();
+        uint32_t dt_ms = (now_ms >= last_ms) ? (uint32_t)(now_ms - last_ms) : 0UL;
+        last_ms = now_ms;
+
+        if (n < 0) {
+            fprintf(stderr, "[opensvr] Fatal transport read error, exiting.\n");
+            break;
+        }
+        if (n > 0) {
+            olnk_server_feed_bytes(&srv, buf, (size_t)n);
+            last_ms = monotonic_ms();
+        } else if (dt_ms > 0UL) {
+            olnk_server_tick(&srv, dt_ms);
+        }
+    }
+
+    fprintf(
+        stderr,
+        "[opensvr] Stopped. rpcs=%lu rd_sec=%lu wr_sec=%lu ka=%lu baud_sw=%lu rx_ok=%lu rx_err=%lu\n",
+        (unsigned long)srv.rpc_count,
+        (unsigned long)srv.sectors_read_total,
+        (unsigned long)srv.sectors_written_total,
+        (unsigned long)srv.link.keepalives_ok,
+        (unsigned long)srv.link.baud_switches,
+        (unsigned long)srv.link.frames_rx_ok,
+        (unsigned long)srv.link.frames_rx_err
+    );
+    win32_close_hal(&hal);
+    return 0;
+}
+
+#else /* !defined(_WIN32) */
 
 typedef struct {
     int rx_fd;
@@ -1035,18 +1335,6 @@ static void posix_close_hal(posix_hal_t *hal) {
     }
     hal->rx_fd = -1;
     hal->tx_fd = -1;
-}
-
-static uint64_t monotonic_ms(void) {
-    struct timeval tv;
-    (void)gettimeofday(&tv, NULL);
-    return ((uint64_t)tv.tv_sec * 1000ULL) + ((uint64_t)tv.tv_usec / 1000ULL);
-}
-
-static void on_verbose_event(const char *name, uint32_t a1, uint32_t a2, void *ud) {
-    (void)ud;
-    fprintf(stderr, "[opensvr] event=%s arg1=%lu (0x%lX) arg2=%lu\n",
-            name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
 }
 
 static int run_posix_server(
@@ -1295,14 +1583,20 @@ int main(int argc, char **argv) {
     }
 
 #if defined(_WIN32)
-    (void)max_baud_idx;
-    (void)echo_mode;
-    (void)pace_us;
-    (void)idle_timeout_ms;
-    (void)verbose;
-    fprintf(stderr, "[opensvr] POSIX --port/--pipe server mode requires Linux or macOS.\n");
-    file_drive_set_close(&drives);
-    return 1;
+    {
+        int rc = run_win32_server(
+            port_path,
+            pipe_prefix,
+            max_baud_idx,
+            echo_mode,
+            pace_us,
+            idle_timeout_ms,
+            verbose,
+            &drives
+        );
+        file_drive_set_close(&drives);
+        return rc;
+    }
 #else
     {
         int rc = run_posix_server(
