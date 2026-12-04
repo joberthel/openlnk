@@ -1102,6 +1102,7 @@ static int run_rcopy_over_transport(
 
     st = olnk_rcopy_sender_init(&sender, tr);
     if (st != OLNK_OK) {
+        fprintf(stderr, "[opensvr] ERROR: /RCOPY sender init failed (status=%d)\n", (int)st);
         return 1;
     }
 
@@ -1146,10 +1147,15 @@ static int run_rcopy_over_transport(
         }
         fsize = (uint32_t)fsize64;
 #if !defined(_WIN32)
-        (void)fseeko(fp, 0, SEEK_SET);
+        if (fseeko(fp, 0, SEEK_SET) != 0)
 #else
-        (void)_fseeki64(fp, 0LL, SEEK_SET);
+        if (_fseeki64(fp, 0LL, SEEK_SET) != 0)
 #endif
+        {
+            fprintf(stderr, "[opensvr] ERROR: Failed to seek file '%s'\n", file_paths[k]);
+            fclose(fp);
+            return 1;
+        }
         rcopy_extract_dos_name(file_paths[k], dos_name, sizeof(dos_name));
         rcopy_file_dos_timestamp(file_paths[k], &dtime, &ddate);
 
@@ -1169,6 +1175,9 @@ static int run_rcopy_over_transport(
             }
             st = olnk_rcopy_send_file_chunk(&sender, &hdr, chunk_buf, (uint16_t)nread, sent);
             sent += (uint32_t)nread;
+        }
+        if (ferror(fp) || ((st == OLNK_OK) && (sent < fsize))) {
+            st = OLNK_ERR_HAL_IO;
         }
         fclose(fp);
         if (st == OLNK_OK) {
