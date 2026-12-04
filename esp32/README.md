@@ -188,7 +188,9 @@ python3 esp32/tools/make_arduino_bundle.py --out dist/openlnk-arduino.zip
 
 ## Gate 5 (`TC_PLAT_01`) Hardware Parity Soak-Test Checklist
 
-Before marking [COMPATIBILITY.md](../COMPATIBILITY.md) Level 5 / Gate 5 (`TC_PLAT_01`) as `VERIFIED`, execute and archive logs for all steps on a real vintage DOS PC (e.g. IBM PC/XT 5160 or 286/386/486 with 8250/16450/16550A COM1):
+> **Status: `VERIFIED` (`2026-12-04`)** — Level 5 / Gate 5 (`TC_PLAT_01`) is verified in [COMPATIBILITY.md](../COMPATIBILITY.md) on a real **NEC V30 MS-DOS 5.0 PC** (`INTERLNK.EXE` @ 115200 bps) ↔ **ESP32-C3** over MAX3232 UART (tested with both **Raw SD card** and **internal ESP32 flash** storage).
+
+Use the checklist below as a reference procedure when validating additional vintage DOS hardware (e.g. IBM PC/XT 5160 or 286/386/486 with 8250/16450/16550A COM1):
 
 - [ ] **Hardware Setup:** ESP32 + 3.3V MAX3232 + FAT16 microSD card wired via 3-wire null-modem to PC `COM1:`. Confirm common GND and 3.3V VCC on MAX3232.
 - [ ] **Phase A & B Connect:** Load `DEVICE=C:\DOS\INTERLNK.EXE /COM1` (or `OPENLNK.SYS /COM1`) on the PC. Verify ESP32 log prints `SYNC_OK`, stepwise `BAUD_SWITCH` up to target ceiling (e.g. 9600 on 8250 XT, up to 115200 on 16550A), `SESSION_SYNC`, and `MAP_CONFIG`.
