@@ -206,6 +206,14 @@ static bool vfat_host_rename_replace(const char *tmp_path, const char *host_path
 #endif
 }
 
+static bool vfat_fseek64(FILE *fp, uint64_t offset) {
+#if defined(_WIN32)
+    return _fseeki64(fp, (__int64)offset, SEEK_SET) == 0;
+#else
+    return fseeko(fp, (off_t)offset, SEEK_SET) == 0;
+#endif
+}
+
 static void vfat_copy_str(char *dst, size_t dst_cap, const char *src) {
     size_t len;
     if ((dst == NULL) || (dst_cap == 0U)) {
@@ -1013,7 +1021,7 @@ static void vfat_read_clean_cluster(vfat_dir_drive_t *drv, uint16_t cluster, uin
         if (bk->file_index < drv->backing_file_count) {
             FILE *fp = fopen(drv->backing_files[bk->file_index].host_path, "rb");
             if (fp != NULL) {
-                if (fseeko(fp, (off_t)bk->file_offset, SEEK_SET) == 0) {
+                if (vfat_fseek64(fp, (uint64_t)bk->file_offset)) {
                     if ((fread(out_buf, 1U, drv->cluster_bytes, fp) == 0U) && ferror(fp)) {
                         memset(out_buf, 0, drv->cluster_bytes);
                     }
