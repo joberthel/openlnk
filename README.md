@@ -4,7 +4,7 @@ Clean-room ISO C99 reimplementation, formal protocol specification, and multi-pl
 
 - **Zero dynamic allocation & zero floating-point** in `libopenlnk` (`cleanroom/src/`, `cleanroom/include/`) — strictly ISO C99 (`-std=c99 -Werror -pedantic`), 16-bit safe, statically buffered.
 - **Full bidirectional interoperability** with original MS-DOS 6.22 `INTERLNK.EXE` and `INTERSVR.EXE` as well as all clean-room OpenLNK targets over a standard **3-wire RS-232 null-modem cable** (no hardware RTS/CTS required) at up to **115200 bps**.
-- **Verified on real MS-DOS hardware** (Levels 1–4 of 5 passed across all 5 live desktop ↔ MS-DOS combinations; see [COMPATIBILITY.md](COMPATIBILITY.md)).
+- **Verified on real MS-DOS hardware** (Levels 1–5 of 5 passed across all 5 live desktop ↔ MS-DOS combinations and Gate 5 ESP32-C3 ↔ NEC V30 MS-DOS 5.0 parity; see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
 ```text
 +---------------------------------------------------------------------------------------+
@@ -27,9 +27,9 @@ Clean-room ISO C99 reimplementation, formal protocol specification, and multi-pl
 | Platform | Targets & Roles | Transport / Storage | Real-Hardware & CI Status |
 | :--- | :--- | :--- | :--- |
 | **macOS / Linux Desktop** | `opensvr` (Server), `openlnk` (Client) | POSIX serial (`--port`), 86Box Named Pipe (`--pipe`, `--peer-pipe`); Virtual FAT16 host folder (`--dir`), raw `.img` & Fixed-Size `.vhd` | **Verified** on real MS-DOS PC (PL2303 USB-RS232 @ 115200 bps) & 86Box; CI GCC/Clang + ASan/UBSan |
-| **Windows Desktop** | `libopenlnk`, `opensvr`, `openlnk` | MSVC (`/W4 /WX`) library build, unit tests & `--self-test` *(live POSIX `--port`/`--pipe` CLI requires Linux/macOS)* | **CI Configured** (Windows x64 MSVC build, CTest & `--self-test`) |
-| **16-Bit Real-Mode MS-DOS 5.0/6.22** | [`OPENLNK.SYS`, `OPENSVR.EXE`, `OPENLNK.EXE`](cleanroom/dos/README.md) | Direct `8250`/`16450`/`16550A` UART (`COM1`–`COM4`), `INT 25h`/`26h` + `INT 21h 440Dh` IOCTL BPB (hard disks, floppies, RAMDrives) | **Verified** on real MS-DOS PC @ 115200 bps (`OPENLNK.SYS` T1–T7, `OPENSVR.EXE`, `OPENLNK.EXE`), 86Box & 164/164 CTest |
-| **ESP32 Embedded** | [Server & Client + `/dos` VFS](esp32/README.md) | 3.3V MAX3232 UART (`1200`–`115200` bps); Raw SDMMC/SDSPI, `.img`/`.vhd` VFS, and FatFs `/dos` POSIX mount | **CI Verified** (ESP-IDF 5.3.2 `esp32`/`esp32c3`, 262/262 CTest); Gate 5 PC/XT soak test **Pending** |
+| **Windows Desktop** | `libopenlnk`, `opensvr`, `openlnk` | Native Win32 serial (`--port COMx`), Virtual FAT16 host folder (`--dir`), raw `.img`/`.vhd`, LPT spoolers (`--lpt1`–`--lpt3`) *(86Box `--pipe`/`--peer-pipe` and `--rcopy` are POSIX-only)* | **CI Configured** (Windows x64 MSVC `/W4 /WX` build, CTest & `--self-test`) |
+| **16-Bit Real-Mode MS-DOS 5.0/6.22** | [`OPENLNK.SYS`, `OPENSVR.EXE`, `OPENLNK.EXE`, `FXB.COM`](cleanroom/dos/README.md) | Direct `8250`/`16450`/`16550A` UART (`COM1`–`COM4`), `INT 25h`/`26h` + `INT 21h 440Dh` IOCTL BPB (hard disks, floppies, RAMDrives), `/RCOPY` bootstrap (`FXB.COM`) | **Verified** on real MS-DOS PC @ 115200 bps (`OPENLNK.SYS` T1–T7, `OPENSVR.EXE`, `OPENLNK.EXE`), 86Box & 164/164 CTest |
+| **ESP32 Embedded** | [Server & Client + `/dos` VFS](esp32/README.md) | 3.3V MAX3232 UART (`1200`–`115200` bps); Raw SDMMC/SDSPI, internal flash / `.img`/`.vhd` VFS, and FatFs `/dos` POSIX mount | **Verified** on real MS-DOS HW (`2026-12-04`: NEC V30 MS-DOS 5.0 `INTERLNK.EXE` ↔ ESP32-C3 + MAX3232 @ 115200 bps, Raw SD & internal flash); CI ESP-IDF 5.3.2 + 262/262 CTest |
 
 Full stage-by-stage verification evidence (`TC_LINK_01` through `TC_PLAT_01`) and Golden Trace parity results are tracked in [COMPATIBILITY.md](COMPATIBILITY.md).
 
@@ -91,9 +91,12 @@ From macOS/Linux, query drives, browse FAT12/FAT16 directories, copy files, dump
 ./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C ls
 ./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C ls DOS
 
-# Print or download a remote file:
+# Print, download, upload, create directories, or remove files:
 ./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C cat AUTOEXEC.BAT
 ./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C get CONFIG.SYS -o config.sys
+./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C put local.txt REMOTE.TXT
+./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C mkdir NEWDIR
+./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C rm OLD.TXT
 
 # Dump raw partition sectors to a local image file:
 ./cleanroom/build/openlnk --port /dev/cu.usbserial-2140 --unit C dump -o dos_c.img
@@ -120,16 +123,21 @@ OPENLNK /COM1 /GET TOOLS.ZIP C:\TOOLS.ZIP C:
 ### `opensvr` (Server CLI)
 
 ```text
-opensvr (--port <tty/pty> | --pipe <prefix>) (--dir <folder> | --image <path> | --drive <L>:<path>) [options]
+opensvr (--port <tty/pty|COMx> | --pipe <prefix>) (--dir <folder> | --image <path> | --drive <L>:<path>) [options]
+opensvr --port <tty/pty> --rcopy <FXB.COM> <file1> [file2...]
 ```
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--port <tty/pty>` | — | POSIX raw `8N1` serial device (Linux/macOS; clears `CRTSCTS` & `IGNPAR`) |
-| `--pipe <prefix>` | — | 86Box Named Pipe FIFOs (`<prefix>.in` / `<prefix>.out`, auto-created) |
+| `--port <tty/pty\|COMx>` | — | Serial device: POSIX raw `8N1` tty/pty (Linux/macOS) or Win32 `COMx` (Windows) |
+| `--pipe <prefix>` | — | 86Box Named Pipe FIFOs (`<prefix>.in` / `<prefix>.out`, auto-created; POSIX-only) |
 | `--dir <folder>` | — | Share host folder as Virtual FAT16 drive (RW + live `MEDIA_CHECK=0xFF` refresh; auto unit) |
 | `--image <path>` | — | Attach raw FAT12/FAT16 `.img` or Fixed-Size `.vhd` image (auto MBR/VHD detection; auto unit) |
 | `--drive <L>:<path>` | — | Map image or host folder (auto-detected) to explicit server drive letter `A`–`Z` |
+| `--lpt1 <path\|->` | — | Attach virtual `LPT1` printer spooler (append to `<path>` or `-` for `stdout`) |
+| `--lpt2 <path\|->` | — | Attach virtual `LPT2` printer spooler (append to `<path>` or `-` for `stdout`) |
+| `--lpt3 <path\|->` | — | Attach virtual `LPT3` printer spooler (append to `<path>` or `-` for `stdout`) |
+| `--rcopy <fxb> <f...>` | — | Bare-PC bootstrap via `CTTY COM1` + `FXB.COM` (uploads files @ 38400 bps CRC-16; POSIX-only) |
 | `--label <name>` | Folder name / `OPENLNK_DIR` | Optional DOS volume label for `--dir` shares (up to 11 ASCII characters) |
 | `--baud <rate>` | `115200` | Maximum negotiated baud (`1200`, `2400`, `4800`, `9600`, `19200`, `38400`, `57600`, `115200`) |
 | `--read-only` | `false` | Write-protect all attached drives (returns DOS error `0x8100` `WRITE_PROTECT`) |
@@ -148,9 +156,9 @@ openlnk (--port <tty/pty> | --pipe <prefix> | --peer-pipe <prefix>) [options] <c
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--port <tty/pty>` | — | POSIX raw `8N1` serial device (Linux/macOS; clears `CRTSCTS` & `IGNPAR`) |
-| `--pipe <prefix>` | — | Connect to 86Box Named Pipe FIFOs (86Box running `INTERSVR.EXE` / `OPENSVR.EXE`) |
-| `--peer-pipe <prefix>` | — | Connect to host `opensvr --pipe <prefix>` (swaps `.in`/`.out` roles) |
+| `--port <tty/pty\|COMx>` | — | Serial device: POSIX raw `8N1` tty/pty (Linux/macOS) or Win32 `COMx` (Windows) |
+| `--pipe <prefix>` | — | Connect to 86Box Named Pipe FIFOs (86Box running `INTERSVR.EXE` / `OPENSVR.EXE`; POSIX-only) |
+| `--peer-pipe <prefix>` | — | Connect to host `opensvr --pipe <prefix>` (swaps `.in`/`.out` roles; POSIX-only) |
 | `--baud <rate>` | `115200` | Maximum negotiated baud (`1200`..`115200`) |
 | `--unit <L\|N>` | First ready unit | Target server drive letter (`A`–`Z` or `A:`–`Z:`) or 0-based unit index (`0`–`25`) |
 | `--retries <N>` | `25` | Phase A sync retry count |
@@ -170,9 +178,12 @@ openlnk (--port <tty/pty> | --pipe <prefix> | --peer-pipe <prefix>) [options] <c
 | `ls [subdir]` *(alias `dir`)* | List remote FAT12/FAT16 root directory or subdirectory |
 | `cat <remote_path>` | Print remote FAT12/FAT16 file to `stdout` |
 | `get <remote_path> [-o <file>]` | Download remote file (supports subdirectories; writes to `stdout` if `-o` omitted) |
+| `put <local_file> [remote_path]` | Upload local file to remote FAT12/FAT16 drive (supports subdirectories) |
+| `mkdir <remote_path>` | Create directory on remote FAT12/FAT16 drive |
+| `rm <remote_path>` | Remove file or empty directory on remote FAT12/FAT16 drive |
 | `dump -o <out.img> [--start L] [--count N]` | Dump raw partition sectors to a local image file |
 | `write-sector --lba <L> --in <file> [--verify]` | Write raw sector(s) from `<file>` starting at `--lba` |
-| `shell` | Interactive REPL with automatic 100 ms idle keepalives (`info`, `unit`, `ls`/`dir`, `cat`, `get`, `dump`, `ping`, `help`, `quit`) |
+| `shell` | Interactive REPL with automatic 100 ms idle keepalives (`info`, `unit`, `ls`/`dir`, `cat`, `get`, `put`, `mkdir`, `rm`, `dump`, `ping`, `help`, `quit`) |
 
 ---
 
@@ -187,6 +198,7 @@ All three targets compile with **Open Watcom v2** (`-ms -0 -za99 -wx -we -os -zm
 | `OPENLNK.SYS` | Block Device Driver (`CONFIG.SYS`) | `16,038 B` (`15.7 KiB`) | `13,792 B` (`13.67 KiB` `MEM /C` for `/DRIVES:4`, `13.42 KiB` `/DRIVES:1`, incl. `896 B` private stack; `2,102 B` `INIT` discarded) | Redirects remote drives as native DOS drive letters; supports offline boot & lazy connect |
 | `OPENSVR.EXE` | Standalone DOS MZ Server | `16,824 B` (`16.4 KiB`) | `31,440 B` (`30.7 KiB`, incl. 3 KiB stack) | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
 | `OPENLNK.EXE` | Standalone DOS MZ Client CLI | `11,596 B` (`11.3 KiB`) | `23,472 B` (`22.9 KiB`, incl. 3 KiB stack) | One-shot drive info, `/DIR`, and `/GET` without modifying `CONFIG.SYS` |
+| `FXB.COM` | DOS `.COM` Bootstrap Receiver | `<= 2,048 B` (`2.0 KiB`, zero `0x1A` bytes) | `8086/8088` `.COM` (`~10 KiB`) | `/RCOPY` Phase 2 bare-PC bootstrap receiver (`CTTY COM1` -> 38400 bps CRC-16) |
 
 > **MS-DOS 6.22 RAM Benchmark vs. Original `INTERLNK`/`INTERSVR`:** Measured live in 86Box MS-DOS 6.22 — `OPENSVR.EXE` uses **4.2×–5.3× less conventional RAM** than `INTERSVR.EXE` (`32 KiB` min / `30.95 KiB` HWM vs. `132 KiB` min / `165.1 KiB` claimed), while `OPENLNK.SYS` uses **`13.67 KiB`** (`13.42 KiB` for 1 drive; `15.67 KiB` at `SYS_MAX_PAYLOAD=4096`) vs. `7.67–9.33 KiB` for assembly `INTERLNK.EXE` (`OPENLNK.EXE` standalone: `24 KiB` min / `20 KiB` at 4K). See **[docs/dos_ram_benchmark.md](docs/dos_ram_benchmark.md)** and [`tools/bench/run_dos_ram_benchmark.py`](tools/bench/run_dos_ram_benchmark.py).
 

@@ -179,6 +179,7 @@ jobs:
             cleanroom/dos/build/OPENSVR.EXE
             cleanroom/dos/build/OPENLNK.EXE
             cleanroom/dos/build/OPENLNK.SYS
+            cleanroom/dos/build/FXB.COM
             cleanroom/dos/build/OPENSVR.MAP
             cleanroom/dos/build/OPENLNKX.MAP
             cleanroom/dos/build/OPENLNK.MAP

@@ -19,6 +19,7 @@ Compiled with Open Watcom v2 (`-ms -0 -za99 -wx -we -os -zm -s -zl` + WASM `-0`;
 | **`OPENLNK.SYS`** | MS-DOS Block Device Driver (raw binary) | `16,038 B` / `15.7 KiB` (`<= 16.5 KiB`) | `13,792 B` (`/DRIVES:4`; `14.0 KB` / `13.67 KiB` in `MEM /C`, `13,936 B` max 8-drv; `896 B` private stack) | `0` | Mounts remote drives as native DOS letters (`D:`, `E:`, ...) via `CONFIG.SYS` |
 | **`OPENSVR.EXE`** | DOS MZ Executable | `16,824 B` / `16.4 KiB` (`<= 16.75 KiB`) | `31,440 B` / `30.7 KiB` (`3,072 B` stack) | `0` | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
 | **`OPENLNK.EXE`** | DOS MZ Executable | `11,596 B` / `11.3 KiB` (`<= 12.0 KiB`) | `23,472 B` / `22.9 KiB` (`3,072 B` stack) | `0` | Standalone one-shot client CLI (drive info, `/DIR`, `/GET`) without reboot |
+| **`FXB.COM`** | DOS `.COM` Binary | `<= 2,048 B` / `2.0 KiB` (zero `0x1A` bytes) | `8086/8088` `.COM` (`~10 KiB`) | `0` | `/RCOPY` Phase 2 bare-PC bootstrap receiver (`CTTY COM1` -> 38400 bps CRC-16) |
 
 ### How Zero-CRT & Small Footprint Work
 
@@ -173,6 +174,27 @@ FC /B C:\TEST64K.BIN C:\VERIFY.BIN
 
 ---
 
+## 4. `FXB.COM` — `/RCOPY` Bare-PC Bootstrap Receiver
+
+Bootstraps a bare MS-DOS PC that has no OpenLNK binaries installed yet over a 3-wire null-modem cable using `opensvr --rcopy` (POSIX Linux/macOS):
+
+1. On the bare MS-DOS PC, redirect console I/O to `COM1:` at 2400 bps:
+   ```bat
+   MODE COM1:2400,N,8,1
+   CTTY COM1
+   ```
+2. On the host, run `opensvr --rcopy`:
+   ```bash
+   opensvr --port /dev/ttyUSB0 --rcopy cleanroom/dos/build/FXB.COM \
+     cleanroom/dos/build/OPENLNK.SYS \
+     cleanroom/dos/build/OPENLNK.EXE \
+     cleanroom/dos/build/OPENSVR.EXE
+   ```
+3. **Phase 1 (`2400` bps):** `opensvr` drives the remote DOS prompt via `COPY COM1: FXB.COM` to upload `FXB.COM` (guaranteed zero `0x1A` Ctrl-Z bytes so `COPY` does not truncate early).
+4. **Phase 2 (`38400` bps):** `FXB.COM` switches `COM1:` to `38400` bps, receives each requested file with CRC-16/GENIBUS verification, deletes temporary `FXB.COM`, and restores `CTTY CON`.
+
+---
+
 ## Hardware Requirements & Null-Modem Wiring
 
 ### CPU, DOS & UART Support
@@ -218,7 +240,7 @@ docker run --rm --platform linux/amd64 -v "$PWD:/workspace" openlnk-watcom \
   make -C cleanroom/dos -f Makefile.watcom clean all MAX_PAYLOAD=4096 SYS_MAX_PAYLOAD=4096
 ```
 
-Outputs are written to `cleanroom/dos/build/` (`OPENLNK.SYS`, `OPENSVR.EXE`, `OPENLNK.EXE`, and linker maps `OPENLNK.MAP`, `OPENSVR.MAP`, `OPENLNKX.MAP`).
+Outputs are written to `cleanroom/dos/build/` (`OPENLNK.SYS`, `OPENSVR.EXE`, `OPENLNK.EXE`, `FXB.COM`, and linker maps `OPENLNK.MAP`, `OPENSVR.MAP`, `OPENLNKX.MAP`).
 
 ### Option B — Local Open Watcom v2 Installation (Linux x64)
 

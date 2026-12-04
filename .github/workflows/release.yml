@@ -96,6 +96,7 @@ jobs:
           export PATH="$WATCOM/binl64:$PATH"
           make -C cleanroom/dos -f Makefile.watcom
           python3 tools/ci/verify_dos_binaries.py --build-dir cleanroom/dos/build
+          test -f cleanroom/dos/build/FXB.COM
           python3 -c '
           import os
           from pathlib import Path
@@ -136,12 +137,14 @@ jobs:
               f"  OPENLNK.SYS  MS-DOS 5.0/6.22 Block Device Driver (CONFIG.SYS)\n"
               f"  OPENLNK.EXE  MS-DOS 16-bit Client CLI\n"
               f"  OPENSVR.EXE  MS-DOS 16-bit Server\n"
+              f"  FXB.COM      /RCOPY Phase 2 Bootstrap Receiver (38400 bps CRC-16)\n"
               f"  LICENSE.TXT  MIT License\n\n"
               f"Quick Usage:\n"
               f"  CONFIG.SYS : DEVICE=C:\\OPENLNK\\OPENLNK.SYS /COM1 /BAUD:115200 /DRIVES:4\n"
               f"  Server     : OPENSVR C: /COM1 /BAUD:115200\n"
               f"  Client CLI : OPENLNK /COM1 /DIR\n"
-              f"               OPENLNK /COM1 /GET README.TXT\n\n"
+              f"               OPENLNK /COM1 /GET README.TXT\n"
+              f"  /RCOPY     : opensvr --port /dev/ttyUSB0 --rcopy FXB.COM OPENLNK.SYS ...\n\n"
               f"Toolchain:\n"
               f"  {watcom_banner}\n"
           ).replace("\n", "\r\n").encode("ascii")
@@ -152,7 +155,7 @@ jobs:
 
           dos_zip = dist / f"openlnk-{tag}-dos16.zip"
           with zipfile.ZipFile(dos_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for fname in ("OPENSVR.EXE", "OPENLNK.EXE", "OPENLNK.SYS"):
+              for fname in ("OPENSVR.EXE", "OPENLNK.EXE", "OPENLNK.SYS", "FXB.COM"):
                   zf.write(bdir / fname, arcname=fname)
               zf.writestr("README.TXT", readme_dos)
               zf.writestr("LICENSE.TXT", license_dos)
