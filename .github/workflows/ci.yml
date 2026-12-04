@@ -339,7 +339,7 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          python3 -c '
+          python3 - <<'EOF'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
           bad = {k: v.get("result") for k, v in needs.items() if v.get("result") != "success"}
@@ -348,4 +348,4 @@ jobs:
           if bad:
               print("FAILED:", bad, file=sys.stderr)
               sys.exit(1)
-          '
+          EOF
