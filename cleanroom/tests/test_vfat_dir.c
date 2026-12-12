@@ -361,6 +361,97 @@ static void test_file_collisions(void) {
     (void)rmdir(share);
     remove_temp_dir(base);
 }
+
+static bool host_exists(const char *dir, const char *name) {
+    char path[700];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return (stat(path, &st) == 0);
+}
+
+/* F8: a subdirectory whose start cluster is transiently invalid must not lose its host files. */
+static void test_subdir_in_flight(void) {
+    char base[512];
+    char share[600];
+    char sub[700];
+    vfat_dir_drive_t *drv;
+    olnk_drive_info_t info;
+    uint8_t orig[512];
+    uint8_t sec[512];
+    uint8_t fat[512];
+    uint16_t xfer = 0U;
+    uint32_t fat1, fat2, root;
+    uint16_t sub_clus = 0U, b_clus = 0U;
+    unsigned int i, sub_off = 0xFFFFU, b_off = 0xFFFFU;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    snprintf(sub, sizeof(sub), "%s/SUB", share);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    EXPECT_TRUE(mkdir(sub, 0755) == 0);
+    EXPECT_TRUE(write_host_file(sub, "A.TXT", "AAA"));
+    EXPECT_TRUE(write_host_file(share, "B.TXT", "BBB"));
+
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        memset(&info, 0, sizeof(info));
+        EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+        fat1 = info.bpb.reserved_sectors;
+        fat2 = fat1 + info.bpb.sectors_per_fat;
+        root = fat2 + info.bpb.sectors_per_fat;
+
+        EXPECT_EQ_U32(vfat_dir_read_sectors(drv, root, 1U, orig, &xfer), OLNK_DOS_STATUS_DONE);
+        for (i = 0U; i < 16U; ++i) {
+            if (memcmp(&orig[i * 32U], "SUB        ", 11U) == 0) {
+                sub_off = i * 32U;
+                sub_clus = (uint16_t)(orig[sub_off + 26U] | (orig[sub_off + 27U] << 8));
+            } else if (memcmp(&orig[i * 32U], "B       TXT", 11U) == 0) {
+                b_off = i * 32U;
+                b_clus = (uint16_t)(orig[b_off + 26U] | (orig[b_off + 27U] << 8));
+            }
+        }
+        EXPECT_TRUE(sub_off != 0xFFFFU);
+        EXPECT_TRUE(b_off != 0xFFFFU);
+
+        if ((sub_off != 0xFFFFU) && (b_off != 0xFFFFU)) {
+            /* SUB -> free cluster 300 (FAT entry 0): in flight. */
+            memcpy(sec, orig, sizeof(sec));
+            put_le16(&sec[sub_off + 26U], 300U);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+            EXPECT_TRUE(host_exists(sub, "A.TXT"));
+            EXPECT_TRUE(host_exists(share, "SUB"));
+
+            /* Consistent again. */
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, orig, &xfer, false), OLNK_DOS_STATUS_DONE);
+            EXPECT_TRUE(host_exists(sub, "A.TXT"));
+
+            /* Real DOS delete of B.TXT: entry 0xE5 + FAT chain freed. */
+            EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1, 1U, fat, &xfer), OLNK_DOS_STATUS_DONE);
+            put_le16(&fat[b_clus * 2U], 0U);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat1, 1U, fat, &xfer, false), OLNK_DOS_STATUS_DONE);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat2, 1U, fat, &xfer, false), OLNK_DOS_STATUS_DONE);
+            memcpy(sec, orig, sizeof(sec));
+            sec[b_off] = 0xE5U;
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+            EXPECT_TRUE(!host_exists(share, "B.TXT"));
+            EXPECT_TRUE(host_exists(sub, "A.TXT"));
+            (void)sub_clus;
+        }
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(host_exists(sub, "A.TXT"));
+    EXPECT_TRUE(!host_exists(share, "B.TXT"));
+
+    remove_host_file(sub, "A.TXT");
+    remove_host_file(share, "B.TXT");
+    (void)rmdir(sub);
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
 #endif
 
 int main(void) {
@@ -420,6 +511,7 @@ int main(void) {
 #ifndef _WIN32
     test_symlink_not_followed();
     test_file_collisions();
+    test_subdir_in_flight();
 #endif
 
     remove_host_file(dir_path, "ADDED.TXT");

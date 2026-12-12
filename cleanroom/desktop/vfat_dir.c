@@ -1284,6 +1284,19 @@ static bool vfat_write_chain_to_host_file(
     return true;
 }
 
+/* Keep a tracked node and all its tracked descendants alive for this sync. */
+static void vfat_mark_subtree_seen(vfat_dir_drive_t *drv, const char *dos_rel) {
+    size_t len = strlen(dos_rel);
+    size_t i;
+    for (i = 0U; i < drv->tracked_count; ++i) {
+        const char *p = drv->tracked[i].dos_path;
+        if ((strcmp(p, dos_rel) == 0) ||
+            ((strncmp(p, dos_rel, len) == 0) && (p[len] == '/'))) {
+            drv->tracked[i].seen_in_walk = true;
+        }
+    }
+}
+
 static void vfat_sync_walk_dir(
     vfat_dir_drive_t *drv,
     uint16_t dir_cluster, /* 0 = root */
@@ -1369,7 +1382,11 @@ static void vfat_sync_walk_dir(
                 /* Subdirectory */
                 if ((fclus < 2U) || (fclus >= (uint16_t)(drv->num_clusters + 2U)) ||
                     (vfat_fat16_get(drv, fclus) == 0x0000U)) {
+                    /* In flight: the subtree cannot be walked, so never let the
+                     * deletion pass treat it as removed by DOS. Protection is limited
+                     * to this subtree so unrelated DOS deletions still propagate. */
                     *any_in_flight = true;
+                    vfat_mark_subtree_seen(drv, dos_rel);
                     continue;
                 }
                 if (tn == NULL) {
