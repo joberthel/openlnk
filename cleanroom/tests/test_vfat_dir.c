@@ -452,6 +452,181 @@ static void test_subdir_in_flight(void) {
     (void)rmdir(share);
     remove_temp_dir(base);
 }
+
+static uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* Walks a directory (start 0 = root) through the FAT chain with raw sector reads.
+ * Counts used entries (excluding label, '.', '..', deleted). Optionally returns the
+ * LBA/offset of the first free slot. */
+static size_t walk_dir_chain(vfat_dir_drive_t *drv, uint16_t start, uint32_t *free_lba, size_t *free_off) {
+    olnk_drive_info_t info;
+    uint8_t sec[512];
+    uint8_t fatsec[512];
+    uint16_t xfer = 0U;
+    uint32_t fat1, root, data, spc;
+    uint16_t c = start;
+    size_t used = 0U;
+    unsigned int guard = 0U;
+
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+    fat1 = info.bpb.reserved_sectors;
+    root = fat1 + 2U * info.bpb.sectors_per_fat;
+    data = root + (((uint32_t)info.bpb.root_entries * 32U) / 512U);
+    spc = info.bpb.sectors_per_cluster;
+    if (free_lba != NULL) {
+        *free_lba = 0xFFFFFFFFUL;
+    }
+    for (;;) {
+        uint32_t n_sec = (start == 0U) ? (((uint32_t)info.bpb.root_entries * 32U) / 512U) : spc;
+        uint32_t base = (start == 0U) ? root : (data + ((uint32_t)c - 2U) * spc);
+        uint32_t s;
+        for (s = 0U; s < n_sec; ++s) {
+            size_t off;
+            EXPECT_EQ_U32(vfat_dir_read_sectors(drv, base + s, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+            for (off = 0U; off < 512U; off += 32U) {
+                if (sec[off] == 0x00U) {
+                    if ((free_lba != NULL) && (*free_lba == 0xFFFFFFFFUL)) {
+                        *free_lba = base + s;
+                        *free_off = off;
+                    }
+                    continue;
+                }
+                if ((sec[off] == 0xE5U) || ((sec[off + 11U] & 0x08U) != 0U) || (sec[off] == '.')) {
+                    continue;
+                }
+                used += 1U;
+            }
+        }
+        if (start == 0U) {
+            break;
+        }
+        EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1 + (((uint32_t)c * 2U) / 512U), 1U, fatsec, &xfer),
+                      OLNK_DOS_STATUS_DONE);
+        c = rd_le16(&fatsec[((uint32_t)c * 2U) % 512U]);
+        if ((c >= 0xFFF8U) || (c < 2U) || (++guard > 1000U)) {
+            break;
+        }
+    }
+    return used;
+}
+
+/* Subfolder with 200 files spans several clusters; DOS can still add a file there. */
+static void test_large_subdir(void) {
+    char base[512], share[600], sub[700], name[32];
+    vfat_dir_drive_t *drv;
+    olnk_drive_info_t info;
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint32_t fat1, root, data, lba = 0U;
+    size_t off = 0U, i;
+    uint16_t sub_clus = 0U;
+    uint32_t newc;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    snprintf(sub, sizeof(sub), "%s/SUB", share);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    EXPECT_TRUE(mkdir(sub, 0755) == 0);
+    for (i = 0U; i < 200U; ++i) {
+        snprintf(name, sizeof(name), "F%03u.TXT", (unsigned int)i);
+        EXPECT_TRUE(write_host_file(sub, name, "x"));
+    }
+
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        uint32_t spc;
+        memset(&info, 0, sizeof(info));
+        EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+        fat1 = info.bpb.reserved_sectors;
+        root = fat1 + 2U * info.bpb.sectors_per_fat;
+        data = root + (((uint32_t)info.bpb.root_entries * 32U) / 512U);
+        spc = info.bpb.sectors_per_cluster;
+        EXPECT_EQ_U32(vfat_dir_read_sectors(drv, root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+        EXPECT_TRUE(memcmp(&sec[32], "SUB        ", 11U) == 0);
+        sub_clus = rd_le16(&sec[32U + 26U]);
+        EXPECT_EQ_U32(walk_dir_chain(drv, sub_clus, &lba, &off), 200U);
+
+        /* DOS creates NEW.TXT (5 bytes) in the first free slot of the chain. */
+        if (lba != 0xFFFFFFFFUL) {
+            uint8_t fatsec[512];
+            uint32_t c;
+            for (c = 2U; c < 8000U; ++c) {
+                EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1 + ((c * 2U) / 512U), 1U, fatsec, &xfer),
+                              OLNK_DOS_STATUS_DONE);
+                if (rd_le16(&fatsec[(c * 2U) % 512U]) == 0U) {
+                    break;
+                }
+            }
+            newc = c;
+            memset(sec, 0, sizeof(sec));
+            memcpy(sec, "HELLO", 5U);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, data + (newc - 2U) * spc, 1U, sec, &xfer, false),
+                          OLNK_DOS_STATUS_DONE);
+            EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1 + ((newc * 2U) / 512U), 1U, fatsec, &xfer),
+                          OLNK_DOS_STATUS_DONE);
+            put_le16(&fatsec[(newc * 2U) % 512U], 0xFFFFU);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat1 + ((newc * 2U) / 512U), 1U, fatsec, &xfer, false),
+                          OLNK_DOS_STATUS_DONE);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat1 + info.bpb.sectors_per_fat + ((newc * 2U) / 512U),
+                                                 1U, fatsec, &xfer, false), OLNK_DOS_STATUS_DONE);
+            EXPECT_EQ_U32(vfat_dir_read_sectors(drv, lba, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+            put_dirent(&sec[off], "NEW     TXT", 0x20U, (uint16_t)newc, 5UL);
+            EXPECT_EQ_U32(vfat_dir_write_sectors(drv, lba, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+            {
+                char buf[16];
+                EXPECT_TRUE(read_host_file(sub, "NEW.TXT", buf, sizeof(buf)));
+                EXPECT_TRUE(strcmp(buf, "HELLO") == 0);
+            }
+        }
+        vfat_dir_close(drv);
+    }
+
+    for (i = 0U; i < 200U; ++i) {
+        snprintf(name, sizeof(name), "F%03u.TXT", (unsigned int)i);
+        remove_host_file(sub, name);
+    }
+    remove_host_file(sub, "NEW.TXT");
+    (void)rmdir(sub);
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
+
+/* More host entries than the fixed FAT16 root holds: no crash, first 511 visible. */
+static void test_root_overflow(void) {
+    char base[512], share[600], name[32];
+    vfat_dir_drive_t *drv;
+    size_t i;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    for (i = 0U; i < 600U; ++i) {
+        snprintf(name, sizeof(name), "G%03u.TXT", (unsigned int)i);
+        EXPECT_TRUE(write_host_file(share, name, "x"));
+    }
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        EXPECT_EQ_U32(walk_dir_chain(drv, 0U, NULL, NULL), 511U);
+        vfat_dir_close(drv);
+    }
+    for (i = 0U; i < 600U; ++i) {
+        snprintf(name, sizeof(name), "G%03u.TXT", (unsigned int)i);
+        remove_host_file(share, name);
+    }
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
 #endif
 
 int main(void) {
@@ -512,6 +687,8 @@ int main(void) {
     test_symlink_not_followed();
     test_file_collisions();
     test_subdir_in_flight();
+    test_large_subdir();
+    test_root_overflow();
 #endif
 
     remove_host_file(dir_path, "ADDED.TXT");

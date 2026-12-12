@@ -164,6 +164,8 @@ opensvr.exe --port COM3 --dir C:\dos_share
 
 Advanced options (`--pipe`, `--burst`, `--pace-us`) are described in `opensvr --help`.
 
+**Limits of `--dir` shares:** the folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond that are not visible to DOS, and the FAT16 root directory holds 511 entries (subfolders can have any number). `opensvr` prints a warning when something is left out. File names are mapped to 8.3 names (long names get unique `NAME~1.EXT`-style names).
+
 ### Copy OpenLNK onto a bare DOS PC (`--rcopy`)
 
 Works like `INTERSVR /RCOPY`. This lets you copy files onto a DOS PC that has nothing installed yet, using only the serial cable.

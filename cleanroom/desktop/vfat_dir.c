@@ -59,7 +59,8 @@ typedef struct {
     uint8_t kind;
     uint32_t file_index;     /* Index into drv->backing_files if VFAT_BACKING_FILE */
     uint32_t file_offset;    /* Byte offset within host file */
-    uint8_t *dir_bytes;      /* Synthesized subdir cluster buffer if VFAT_BACKING_DIR */
+    uint8_t *dir_bytes;      /* This cluster's slice of the synthesized subdir buffer (VFAT_BACKING_DIR) */
+    uint8_t dir_owner;       /* Non-zero on the first cluster of a chain: owns the whole buffer */
 } vfat_cluster_backing_t;
 
 typedef struct {
@@ -110,6 +111,8 @@ struct vfat_dir_drive {
     /* Clean Cluster Backing Map (indexed by cluster 0 .. num_clusters + 1) */
     vfat_cluster_backing_t *backing;
     uint16_t next_alloc_cluster;
+    size_t skipped_entries;     /* Host entries that did not fit the data area (this rebuild) */
+    uint64_t skipped_bytes;
 
     vfat_backing_file_t *backing_files;
     size_t backing_file_count;
@@ -705,7 +708,9 @@ static void vfat_clear_image_state(vfat_dir_drive_t *drv) {
     size_t i;
     if (drv->backing != NULL) {
         for (i = 0U; i < (size_t)drv->num_clusters + 2U; ++i) {
-            free(drv->backing[i].dir_bytes);
+            if (drv->backing[i].dir_owner != 0U) {
+                free(drv->backing[i].dir_bytes);
+            }
         }
         free(drv->backing);
         drv->backing = NULL;
@@ -756,6 +761,16 @@ static uint16_t vfat_alloc_cluster(vfat_dir_drive_t *drv) {
         return 0U;
     }
     return drv->next_alloc_cluster++;
+}
+
+/* Release clusters [first, next_alloc_cluster) again (bump allocator rollback). */
+static void vfat_rollback_alloc(vfat_dir_drive_t *drv, uint16_t first) {
+    uint16_t c;
+    for (c = first; c < drv->next_alloc_cluster; ++c) {
+        vfat_fat16_set(drv, c, 0U);
+        memset(&drv->backing[c], 0, sizeof(drv->backing[c]));
+    }
+    drv->next_alloc_cluster = first;
 }
 
 static uint32_t vfat_add_backing_file(vfat_dir_drive_t *drv, const char *path, uint32_t size) {
@@ -836,6 +851,7 @@ static uint16_t vfat_populate_dir(
     size_t used_count = 0U;
     size_t max_entries;
     uint8_t *dir_buf = NULL;
+    uint16_t alloc_mark = 0U;
     uint16_t dir_cluster = 0U;
     size_t dir_slot = 0U;
     size_t i;
@@ -848,26 +864,47 @@ static uint16_t vfat_populate_dir(
     if (is_root) {
         dir_buf = drv->root_dir;
         max_entries = VFAT_ROOT_ENTRIES;
+        if (count > (VFAT_ROOT_ENTRIES - 1U)) {
+            fprintf(stderr,
+                    "opensvr: '%s': the FAT16 root directory holds 511 entries; "
+                    "%lu entries are not visible to DOS\n",
+                    drv->root_path, (unsigned long)(count - (VFAT_ROOT_ENTRIES - 1U)));
+        }
         /* Slot 0: Volume Label entry */
         memset(&dir_buf[0], 0, 32U);
         olnk_label_pad_copy(&dir_buf[0], 11U, drv->volume_label);
         dir_buf[11] = 0x08U; /* Volume ID attribute */
         dir_slot = 1U;
     } else {
-        dir_cluster = vfat_alloc_cluster(drv);
-        if (dir_cluster == 0U) {
-            free(entries);
-            return 0U;
-        }
-        vfat_fat16_set(drv, dir_cluster, 0xFFFFU);
-        dir_buf = (uint8_t *)calloc(1U, drv->cluster_bytes);
+        /* One chain of clusters holds all entries (plus '.' and '..'). */
+        size_t need = ((count + 2U) * 32U + drv->cluster_bytes - 1U) / drv->cluster_bytes;
+        size_t k;
+        alloc_mark = drv->next_alloc_cluster;
+        dir_buf = (uint8_t *)calloc(need, drv->cluster_bytes);
         if (dir_buf == NULL) {
             free(entries);
             return 0U;
         }
-        drv->backing[dir_cluster].kind = (uint8_t)VFAT_BACKING_DIR;
-        drv->backing[dir_cluster].dir_bytes = dir_buf;
-        max_entries = drv->cluster_bytes / 32U;
+        for (k = 0U; k < need; ++k) {
+            uint16_t c = vfat_alloc_cluster(drv);
+            if (c == 0U) {
+                vfat_rollback_alloc(drv, alloc_mark);
+                free(dir_buf);
+                free(entries);
+                drv->skipped_entries += 1U;
+                return 0U;
+            }
+            if (k == 0U) {
+                dir_cluster = c;
+            } else {
+                vfat_fat16_set(drv, (uint16_t)(c - 1U), c);
+            }
+            vfat_fat16_set(drv, c, 0xFFFFU);
+            drv->backing[c].kind = (uint8_t)VFAT_BACKING_DIR;
+            drv->backing[c].dir_bytes = &dir_buf[k * drv->cluster_bytes];
+            drv->backing[c].dir_owner = (k == 0U) ? 1U : 0U;
+        }
+        max_entries = (need * drv->cluster_bytes) / 32U;
 
         /* '.' and '..' entries */
         memset(&dir_buf[0], ' ', 11U);
@@ -913,7 +950,7 @@ static uint16_t vfat_populate_dir(
                 drv, entries[i].full_path, dos_rel, dir_cluster, false, depth + 1U
             );
             if (start_cluster == 0U) {
-                continue;
+                continue; /* counted in vfat_populate_dir when out of clusters */
             }
             memset(slot, 0, 32U);
             memcpy(slot, name83, 11U);
@@ -931,6 +968,7 @@ static uint16_t vfat_populate_dir(
                                          : 0UL;
             uint32_t fidx = 0xFFFFFFFFUL;
             uint16_t prev_c = 0U;
+            uint16_t file_mark = drv->next_alloc_cluster;
             uint32_t ci;
             bool ok = true;
 
@@ -958,6 +996,9 @@ static uint16_t vfat_populate_dir(
                 }
             }
             if (!ok) {
+                vfat_rollback_alloc(drv, file_mark);
+                drv->skipped_entries += 1U;
+                drv->skipped_bytes += fsize;
                 continue;
             }
 
@@ -1024,6 +1065,8 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
     memset(drv->root_dir, 0, sizeof(drv->root_dir));
     drv->next_alloc_cluster = 2U;
     drv->write_gen = 0ULL;
+    drv->skipped_entries = 0U;
+    drv->skipped_bytes = 0ULL;
 
     /* Standard FAT16 media descriptor in entries 0 & 1 */
     vfat_fat16_set(drv, 0U, 0xFFF8U);
@@ -1031,6 +1074,13 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
 
     /* Populate directory tree & file cluster chains */
     (void)vfat_populate_dir(drv, drv->root_path, "", 0U, true, 0U);
+    if (drv->skipped_entries > 0U) {
+        fprintf(stderr,
+                "opensvr: '%s': %lu entries (%lu MiB) do not fit into the virtual FAT16 drive "
+                "and are not visible to DOS\n",
+                drv->root_path, (unsigned long)drv->skipped_entries,
+                (unsigned long)(drv->skipped_bytes >> 20));
+    }
 
     /* Build authentic MS-DOS 6.22 FAT16 VBR at sector 0 */
     {
@@ -1329,7 +1379,7 @@ static void vfat_sync_walk_dir(
             buf = drv->root_dir;
             buf_len = sizeof(drv->root_dir);
         } else {
-            if ((cur_c < 2U) || (cur_c >= (uint16_t)(drv->num_clusters + 2U)) || (guard > 64UL)) {
+            if ((cur_c < 2U) || (cur_c >= (uint16_t)(drv->num_clusters + 2U)) || (guard >= (uint32_t)drv->num_clusters)) {
                 break;
             }
             vfat_read_cluster(drv, cur_c, cbuf);
