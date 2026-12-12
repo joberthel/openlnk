@@ -536,7 +536,9 @@ typedef struct {
     char name[256];
     char full_path[VFAT_MAX_PATH];
     bool is_dir;
+    bool oversize;   /* >= 4 GiB: not representable in FAT16, never exposed or tracked */
     uint32_t size;
+    uint64_t real_size; /* only set for oversize entries */
     time_t mtime;
 } host_entry_t;
 
@@ -579,9 +581,6 @@ static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
             continue;
         }
         is_dir = (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0UL;
-        if ((!is_dir) && (wfd.nFileSizeHigh != 0UL)) {
-            continue; /* FAT16 does not support >= 4 GiB files */
-        }
         if (count >= cap) {
             size_t new_cap = (cap == 0U) ? 32U : (cap * 2U);
             host_entry_t *nl = (host_entry_t *)realloc(list, new_cap * sizeof(host_entry_t));
@@ -596,7 +595,12 @@ static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
         vfat_copy_str(list[count].name, sizeof(list[count].name), wfd.cFileName);
         vfat_copy_str(list[count].full_path, sizeof(list[count].full_path), child);
         list[count].is_dir = is_dir;
-        list[count].size = is_dir ? 0UL : (uint32_t)wfd.nFileSizeLow;
+        if ((!is_dir) && (wfd.nFileSizeHigh != 0UL)) {
+            list[count].oversize = true; /* FAT16 does not support >= 4 GiB files */
+            list[count].real_size = ((uint64_t)wfd.nFileSizeHigh << 32) | (uint64_t)wfd.nFileSizeLow;
+        } else {
+            list[count].size = is_dir ? 0UL : (uint32_t)wfd.nFileSizeLow;
+        }
         list[count].mtime = (_stat(child, &st) == 0) ? st.st_mtime : (time_t)0;
         count += 1U;
     } while (FindNextFileA(hfind, &wfd) != 0);
@@ -643,7 +647,12 @@ static size_t list_host_dir(const char *dir_path, host_entry_t **out_list) {
         vfat_copy_str(list[count].name, sizeof(list[count].name), de->d_name);
         vfat_copy_str(list[count].full_path, sizeof(list[count].full_path), child);
         list[count].is_dir = S_ISDIR(st.st_mode);
-        list[count].size = (st.st_size > 0) ? (uint32_t)st.st_size : 0UL;
+        if ((!list[count].is_dir) && ((uint64_t)st.st_size > 0xFFFFFFFFULL)) {
+            list[count].oversize = true; /* FAT16 does not support >= 4 GiB files */
+            list[count].real_size = (uint64_t)st.st_size;
+        } else {
+            list[count].size = (st.st_size > 0) ? (uint32_t)st.st_size : 0UL;
+        }
         list[count].mtime = st.st_mtime;
         count += 1U;
     }
@@ -674,6 +683,9 @@ static void compute_tree_stats_and_fp(
     count = list_host_dir(dir_path, &entries);
     for (i = 0U; i < count; ++i) {
         uint8_t kind = entries[i].is_dir ? 1U : 0U;
+        if (entries[i].oversize) {
+            continue; /* invisible to DOS: does not contribute to size or fingerprint */
+        }
         uint64_t sz = (uint64_t)entries[i].size;
         uint64_t mt = (uint64_t)entries[i].mtime;
         *fp = fnv1a_update(*fp, entries[i].name, strlen(entries[i].name));
@@ -933,6 +945,12 @@ static uint16_t vfat_populate_dir(
         uint16_t ddate = 0U;
         uint16_t start_cluster = 0U;
 
+        if (entries[i].oversize) {
+            /* Untracked: the host file stays untouched by sync (collision logic keeps it). */
+            drv->skipped_entries += 1U;
+            drv->skipped_bytes += entries[i].real_size;
+            continue;
+        }
         vfat_make_unique_83(entries[i].name, used_83, used_count, name83);
         if (used_83 != NULL) {
             memcpy(used_83[used_count++], name83, 11U);
@@ -964,7 +982,7 @@ static uint16_t vfat_populate_dir(
         } else {
             uint32_t fsize = entries[i].size;
             uint32_t need_clusters = (fsize > 0UL)
-                                         ? ((fsize + drv->cluster_bytes - 1UL) / drv->cluster_bytes)
+                                         ? ((uint32_t)(((uint64_t)fsize + drv->cluster_bytes - 1U) / drv->cluster_bytes))
                                          : 0UL;
             uint32_t fidx = 0xFFFFFFFFUL;
             uint16_t prev_c = 0U;
@@ -1218,7 +1236,7 @@ static bool vfat_chain_valid_and_max_gen(
     uint64_t *out_max_gen
 ) {
     uint32_t need = (file_size > 0UL)
-                        ? ((file_size + drv->cluster_bytes - 1UL) / drv->cluster_bytes)
+                        ? ((uint32_t)(((uint64_t)file_size + drv->cluster_bytes - 1U) / drv->cluster_bytes))
                         : 0UL;
     uint16_t cur = start_cluster;
     uint32_t steps = 0UL;

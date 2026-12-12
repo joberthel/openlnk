@@ -627,6 +627,74 @@ static void test_root_overflow(void) {
     (void)rmdir(share);
     remove_temp_dir(base);
 }
+
+/* Files >= 4 GiB cannot be represented in FAT16: hidden from DOS and never overwritten. */
+static void test_oversize_files(void) {
+    char base[512], share[600], path[700];
+    uint64_t sizes[4];
+    const char *names[4] = {"HUGE4G.BIN", "HUGE45G.BIN", "NEAR4G.BIN", "NEAR4G2.BIN"};
+    const char *names83[4] = {"HUGE4G  BIN", "HUGE45G BIN", "NEAR4G  BIN", "NEAR4G2 BIN"};
+    vfat_dir_drive_t *drv;
+    struct stat st;
+    size_t i;
+    bool ok = true;
+
+    sizes[0] = 0x100000000ULL;
+    sizes[1] = 0x100000000ULL + 4096ULL;
+    sizes[2] = 0xFFFFFFFFULL;
+    sizes[3] = 0xFFFFF800ULL;
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    for (i = 0U; i < 4U; ++i) {
+        FILE *f;
+        snprintf(path, sizeof(path), "%s/%s", share, names[i]);
+        f = fopen(path, "wb");
+        if ((f == NULL) || (fclose(f) != 0) || (truncate(path, (off_t)sizes[i]) != 0) ||
+            (stat(path, &st) != 0) || ((uint64_t)st.st_size != sizes[i])) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        printf("test_vfat_dir: sparse >4 GiB files unsupported here, skipping oversize test\n");
+    } else {
+        EXPECT_TRUE(write_host_file(share, "SMALL.TXT", "x"));
+        drv = vfat_dir_open(share, false, "TESTVOL");
+        EXPECT_TRUE(drv != NULL);
+        if (drv != NULL) {
+            EXPECT_EQ_U32(walk_dir_chain(drv, 0U, NULL, NULL), 1U); /* only SMALL.TXT */
+            dos_create_root_file(drv, names83[0], NULL, NULL);
+            vfat_dir_close(drv);
+        }
+        drv = vfat_dir_open(share, false, "TESTVOL");
+        EXPECT_TRUE(drv != NULL);
+        if (drv != NULL) {
+            dos_create_root_file(drv, names83[2], NULL, NULL);
+            vfat_dir_close(drv);
+        }
+        drv = vfat_dir_open(share, false, "TESTVOL");
+        EXPECT_TRUE(drv != NULL);
+        if (drv != NULL) {
+            dos_create_root_file(drv, names83[3], NULL, NULL);
+            vfat_dir_close(drv);
+        }
+        snprintf(path, sizeof(path), "%s/%s", share, names[0]);
+        EXPECT_TRUE((stat(path, &st) == 0) && ((uint64_t)st.st_size == sizes[0]));
+        for (i = 1U; i < 4U; ++i) {
+            snprintf(path, sizeof(path), "%s/%s", share, names[i]);
+            EXPECT_TRUE((stat(path, &st) == 0) && ((uint64_t)st.st_size == sizes[i]));
+        }
+        remove_host_file(share, "SMALL.TXT");
+    }
+    for (i = 0U; i < 4U; ++i) {
+        remove_host_file(share, names[i]);
+    }
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
 #endif
 
 int main(void) {
@@ -689,6 +757,7 @@ int main(void) {
     test_subdir_in_flight();
     test_large_subdir();
     test_root_overflow();
+    test_oversize_files();
 #endif
 
     remove_host_file(dir_path, "ADDED.TXT");
