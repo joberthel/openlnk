@@ -1784,6 +1784,7 @@ static bool fat_put_impl(
     uint32_t slot_lba = 0UL;
     uint16_t slot_off = 0U;
     uint16_t first_cluster = 0U;
+    uint16_t old_start_cluster = 0U;
     uint16_t prev_cluster = 0U;
     uint32_t remaining = file_size;
     uint16_t max_secs;
@@ -1809,21 +1810,7 @@ static bool fat_put_impl(
         }
         slot_lba = existing.entry_lba;
         slot_off = existing.entry_off;
-        if (existing.start_cluster >= 2U) {
-            /* Clear directory entry cluster/size before freeing chain to avoid dangling links */
-            memset(ent32, 0, sizeof(ent32));
-            memcpy(&ent32[0], pat83, 11U);
-            ent32[11] = 0x20U;
-            fat_encode_now(&dtime, &ddate);
-            olnk_write_u16_le(&ent32[22], dtime);
-            olnk_write_u16_le(&ent32[24], ddate);
-            if (!fat_write_dirent(cli, &vol, slot_lba, slot_off, ent32)) {
-                return false;
-            }
-            if (!remote_fat_free_chain(cli, &vol, existing.start_cluster)) {
-                return false;
-            }
-        }
+        old_start_cluster = existing.start_cluster;
     } else {
         if (!fat_find_free_dirent_slot(cli, &vol, parent_cluster, &slot_lba, &slot_off)) {
             return false;
@@ -1906,6 +1893,12 @@ static bool fat_put_impl(
             (void)remote_fat_free_chain(cli, &vol, first_cluster);
         }
         return false;
+    }
+    /* New entry is live; the old chain is now unreferenced and can be released. */
+    if (old_start_cluster >= 2U) {
+        if (!remote_fat_free_chain(cli, &vol, old_start_cluster)) {
+            fprintf(stderr, "[openlnk] WARNING: Could not free old cluster chain of %s\n", remote_path);
+        }
     }
     return true;
 }
@@ -2235,6 +2228,19 @@ static int cmd_write_sector(
     return ((ior.status & OLNK_DOS_STATUS_ERROR) == 0U) ? 0 : 1;
 }
 
+static uint32_t selftest_free_clusters(olnk_client_t *cli, remote_fat_vol_t *vol) {
+    uint32_t n = 0UL;
+    uint32_t c;
+    vol->fat_cache_secs = 0U; /* other mounts changed the FAT behind this cache */
+    for (c = 2UL; c <= vol->max_cluster; ++c) {
+        uint16_t v = 0xFFFFU;
+        if (remote_fat_next_cluster(cli, vol, (uint16_t)c, &v) && (v == 0U)) {
+            n += 1UL;
+        }
+    }
+    return n;
+}
+
 static int run_self_test(void) {
     static uint8_t disk_img[OLNK_SECTOR_SIZE * 64U];
     static uint8_t wr_20k[OLNK_SECTOR_SIZE * 40U];
@@ -2415,6 +2421,67 @@ static int run_self_test(void) {
     if (cmd_rm(&cli, 0U, "SUBDIR") != 0) {
         fprintf(stderr, "openlnk self-test FAIL: rm SUBDIR\n");
         return 18;
+    }
+
+    /* Overwrite safety: a failed overwrite on a nearly full volume keeps the old file */
+    {
+        static uint8_t ow_tx[OLNK_SECTOR_SIZE * 64U];
+        static uint8_t ow_rx[OLNK_SECTOR_SIZE * 64U];
+        uint32_t csz;
+        uint32_t c;
+        uint32_t free_before;
+        uint32_t free_now;
+
+        if (!remote_fat_mount(&cli, 0U, &vol)) {
+            return 19;
+        }
+        csz = (uint32_t)vol.bpb.sectors_per_cluster * (uint32_t)vol.bps;
+        free_before = selftest_free_clusters(&cli, &vol);
+        if ((free_before < 6UL) || ((free_before * csz) > sizeof(ow_tx))) {
+            fprintf(stderr, "openlnk self-test FAIL: overwrite test geometry\n");
+            return 19;
+        }
+        for (i = 0U; i < sizeof(ow_tx); ++i) {
+            ow_tx[i] = (uint8_t)((i * 7U + 3U) & 0xFFU);
+        }
+        /* OLD.BIN: 2 clusters; FILL.BIN: leaves exactly 1 free cluster */
+        if (!fat_put_bytes(&cli, 0U, ow_tx, 2UL * csz, "OLD.BIN") ||
+            !fat_put_bytes(&cli, 0U, ow_tx, (free_before - 3UL) * csz, "FILL.BIN") ||
+            (selftest_free_clusters(&cli, &vol) != 1UL)) {
+            fprintf(stderr, "openlnk self-test FAIL: overwrite setup \n");
+            return 19;
+        }
+        /* Larger replacement (4 clusters, only 1 + 0 free) must fail and leave OLD.BIN intact */
+        for (c = 0U; c < 4UL * csz; ++c) {
+            ow_rx[c] = (uint8_t)(0xA5U ^ (uint8_t)c);
+        }
+        if (fat_put_bytes(&cli, 0U, ow_rx, 4UL * csz, "OLD.BIN")) {
+            fprintf(stderr, "openlnk self-test FAIL: overwrite on full volume succeeded\n");
+            return 19;
+        }
+        memset(ow_rx, 0, sizeof(ow_rx));
+        if (!fat_get_bytes(&cli, 0U, "OLD.BIN", ow_rx, (uint32_t)sizeof(ow_rx), &rx_size) ||
+            (rx_size != 2UL * csz) || (memcmp(ow_tx, ow_rx, (size_t)rx_size) != 0) ||
+            (selftest_free_clusters(&cli, &vol) != 1UL)) {
+            fprintf(stderr, "openlnk self-test FAIL: failed overwrite damaged old file\n");
+            return 19;
+        }
+        /* Successful 1-cluster overwrite: new content, old 2-cluster chain freed */
+        for (c = 0U; c < csz; ++c) {
+            ow_rx[c] = (uint8_t)(0x5AU ^ (uint8_t)c);
+        }
+        memcpy(ow_tx, ow_rx, csz);
+        if (!fat_put_bytes(&cli, 0U, ow_tx, csz, "OLD.BIN")) {
+            fprintf(stderr, "openlnk self-test FAIL: shrinking overwrite\n");
+            return 19;
+        }
+        memset(ow_rx, 0, sizeof(ow_rx));
+        free_now = selftest_free_clusters(&cli, &vol);
+        if (!fat_get_bytes(&cli, 0U, "OLD.BIN", ow_rx, (uint32_t)sizeof(ow_rx), &rx_size) ||
+            (rx_size != csz) || (memcmp(ow_tx, ow_rx, csz) != 0) || (free_now != 2UL)) {
+            fprintf(stderr, "openlnk self-test FAIL: overwrite result/free clusters\n");
+            return 19;
+        }
     }
 
     printf(
