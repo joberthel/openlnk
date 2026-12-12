@@ -825,8 +825,8 @@ static bool remote_fat_next_cluster(
 }
 
 static bool remote_fat_is_eof(const remote_fat_vol_t *vol, uint16_t cluster) {
-    if (cluster < 2U) {
-        return true;
+    if ((cluster < 2U) || ((uint32_t)cluster > vol->max_cluster)) {
+        return true; /* free/reserved/bad/out-of-range: never walk it */
     }
     return vol->is_fat12 ? (cluster >= 0x0FF8U) : (cluster >= 0xFFF8U);
 }
@@ -1635,6 +1635,7 @@ static bool fat_get_impl(
     fat_dirent_t ent;
     uint16_t cur_cluster;
     uint32_t remaining;
+    uint32_t visited = 0UL;
 
     if (!remote_fat_mount(cli, unit, &vol)) {
         return false;
@@ -1647,11 +1648,22 @@ static bool fat_get_impl(
     cur_cluster = ent.start_cluster;
     remaining = ent.file_size;
 
-    while ((remaining > 0UL) && (!remote_fat_is_eof(&vol, cur_cluster))) {
-        uint32_t lba = vol.data_start_lba +
-                       ((uint32_t)(cur_cluster - 2U) * (uint32_t)vol.bpb.sectors_per_cluster);
-        uint16_t secs_left = (uint16_t)vol.bpb.sectors_per_cluster;
-        uint16_t max_secs = (uint16_t)(sizeof(cluster_buf) / (size_t)vol.bps);
+    while (remaining > 0UL) {
+        uint32_t lba;
+        uint16_t secs_left;
+        uint16_t max_secs;
+
+        if ((cur_cluster < 2U) || ((uint32_t)cur_cluster > vol.max_cluster)) {
+            break; /* end of chain or invalid cluster; reported below */
+        }
+        if (++visited > vol.max_cluster) {
+            fprintf(stderr, "[openlnk] ERROR: FAT chain of %s is cyclic\n", remote_path);
+            return false;
+        }
+        lba = vol.data_start_lba +
+              ((uint32_t)(cur_cluster - 2U) * (uint32_t)vol.bpb.sectors_per_cluster);
+        secs_left = (uint16_t)vol.bpb.sectors_per_cluster;
+        max_secs = (uint16_t)(sizeof(cluster_buf) / (size_t)vol.bps);
         if (max_secs == 0U) {
             max_secs = 1U;
         }
@@ -1690,6 +1702,15 @@ static bool fat_get_impl(
         }
     }
 
+    if (remaining > 0UL) {
+        fprintf(stderr,
+                "[openlnk] ERROR: FAT chain of %s ends early or is invalid (cluster 0x%04X): "
+                "%lu of %lu bytes missing\n",
+                remote_path, (unsigned int)cur_cluster, (unsigned long)remaining,
+                (unsigned long)ent.file_size);
+        return false;
+    }
+
     if (out_size != NULL) {
         *out_size = ent.file_size;
     }
@@ -1715,7 +1736,15 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
 
     ok = fat_get_impl(cli, unit, remote_path, fat_get_fp_writer, out_fp, &fsize);
     if (close_out) {
+        bool is_reg = true; /* Windows: plain remove as before */
+#if !defined(_WIN32)
+        struct stat st;
+        is_reg = (fstat(fileno(out_fp), &st) == 0) && S_ISREG(st.st_mode);
+#endif
         fclose(out_fp);
+        if (!ok && is_reg) {
+            (void)remove(out_path); /* never leave a partial download behind */
+        }
         if (ok) {
             fprintf(stderr, "[openlnk] Downloaded %c:\\%s -> %s (%lu bytes)\n",
                     (char)('A' + (char)unit), remote_path, out_path, (unsigned long)fsize);
@@ -2481,6 +2510,39 @@ static int run_self_test(void) {
             (rx_size != csz) || (memcmp(ow_tx, ow_rx, csz) != 0) || (free_now != 2UL)) {
             fprintf(stderr, "openlnk self-test FAIL: overwrite result/free clusters\n");
             return 19;
+        }
+    }
+
+    /* Corrupt FAT chains must fail the download instead of returning a short file */
+    {
+        uint32_t csz;
+        uint16_t start;
+        uint32_t k;
+
+        if ((cmd_rm(&cli, 0U, "FILL.BIN") != 0) || !remote_fat_mount(&cli, 0U, &vol)) {
+            return 20;
+        }
+        csz = (uint32_t)vol.bpb.sectors_per_cluster * (uint32_t)vol.bps;
+        if ((csz >= sizeof(fat_tx)) || (selftest_free_clusters(&cli, &vol) < 2UL) ||
+            !fat_put_bytes(&cli, 0U, fat_tx, (uint32_t)sizeof(fat_tx), "CHAIN.BIN") ||
+            !remote_fat_mount(&cli, 0U, &vol) ||
+            !resolve_fat_path(&cli, &vol, "CHAIN.BIN", &ent)) {
+            fprintf(stderr, "openlnk self-test FAIL: chain test setup\n");
+            return 20;
+        }
+        start = ent.start_cluster;
+        for (k = 0U; k < 4U; ++k) {
+            /* end-of-chain, free, reserved/bad (FAT12 0xFF7) and out-of-range cluster */
+            static const uint16_t bad_next[4] = {0x0FFFU, 0x0000U, 0x0FF7U, 0x0FF0U};
+            if (!remote_fat_set_cluster(&cli, &vol, start, bad_next[k])) {
+                return 20;
+            }
+            memset(fat_rx, 0, sizeof(fat_rx));
+            if (fat_get_bytes(&cli, 0U, "CHAIN.BIN", fat_rx, (uint32_t)sizeof(fat_rx), &rx_size)) {
+                fprintf(stderr, "openlnk self-test FAIL: truncated FAT chain %u accepted\n",
+                        (unsigned int)k);
+                return 20;
+            }
         }
     }
 
