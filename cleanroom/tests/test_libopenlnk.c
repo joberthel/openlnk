@@ -2209,6 +2209,76 @@ static void test_write_with_large_sector_size(void) {
     bigsec_run(1024U, 1U, 4U);
 }
 
+/* Raw WRITE: announce `announced` sectors, send a 512-byte first fragment if `first` is set,
+ * then one final fragment of `data_len` bytes. */
+static void overrun_run(uint16_t announced, bool first, uint16_t data_len) {
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static lb_bus_t bus;
+    static bigsec_ctx_t ctx;
+    static uint8_t data[8192U * 3U];
+    uint8_t hdr[OLNK_LEN_SECTOR_IO_REQ];
+    uint8_t resp_buf[64];
+    uint16_t resp_len = 0U;
+    bool more = false;
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_storage_ops_t ops;
+    olnk_sector_io_resp_t ior;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.bps = 512U;
+    memset(&ops, 0, sizeof(ops));
+    ops.drive_count = bigsec_drive_count;
+    ops.get_drive_info = bigsec_get_drive_info;
+    ops.write_sectors = bigsec_write_sectors;
+    ops.user_data = &ctx;
+    memset(data, 0x5A, sizeof(data));
+
+    memset(&bus, 0, sizeof(bus));
+    bus.srv = &srv;
+    bus.cli_baud = 9600UL;
+    bus.srv_baud = 9600UL;
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = lb_srv_write;
+    srv_tr.set_baud = lb_srv_set_baud;
+    srv_tr.user_data = &bus;
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = lb_cli_read;
+    cli_tr.write = lb_cli_write;
+    cli_tr.set_baud = lb_cli_set_baud;
+    cli_tr.user_data = &bus;
+    EXPECT_EQ_U32(olnk_server_init(&srv, srv_tr, ops), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_init(&cli, cli_tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_connect(&cli, 3U), OLNK_OK);
+
+    hdr[0] = (uint8_t)OLNK_OP_WRITE_SECTORS;
+    hdr[1] = 0U;
+    hdr[2] = 0xF8U;
+    olnk_write_u16_le(&hdr[3], announced);
+    olnk_write_u16_le(&hdr[5], 10U);
+    olnk_write_u32_le(&hdr[7], 10UL);
+    EXPECT_EQ_U32(olnk_link_send_frame(&cli.link, hdr, OLNK_LEN_SECTOR_IO_REQ, false), OLNK_OK);
+    if (first) {
+        EXPECT_EQ_U32(olnk_link_send_frame(&cli.link, data, 512U, true), OLNK_OK);
+    }
+    EXPECT_EQ_U32(olnk_link_send_frame(&cli.link, data, data_len, false), OLNK_OK);
+    EXPECT_EQ_U32(olnk_link_send_turnaround(&cli.link), OLNK_OK);
+    EXPECT_EQ_U32(olnk_link_recv_frame(&cli.link, resp_buf, sizeof(resp_buf), &resp_len, &more, 1000UL), OLNK_OK);
+    EXPECT_EQ_U32(olnk_decode_sector_io_resp(resp_buf, resp_len, &ior), OLNK_OK);
+
+    EXPECT_EQ_U32(ctx.total_sectors_seen, announced);
+    EXPECT_EQ_U32(ctx.first_lba, 10UL);
+    EXPECT_EQ_U32(ior.status, OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT));
+    EXPECT_TRUE(ior.sectors_transferred <= announced);
+}
+
+static void test_write_data_beyond_announced_count(void) {
+    overrun_run(1U, false, 8192U); /* one oversized frame */
+    overrun_run(2U, true, 8192U);  /* oversized frame after an earlier fragment */
+    overrun_run(3U, false, 8192U);
+}
+
 /* Backend that reports fewer sectors than requested on the first chunk without an error. */
 static uint16_t short_first_read_sectors(
     uint8_t unit, uint32_t lba, uint16_t count, uint8_t *buf, uint16_t *xfer, void *ud
@@ -2281,6 +2351,7 @@ int main(void) {
     test_lpt_printer_redirection();
     test_read_failure_after_first_chunk_is_not_success();
     test_write_with_large_sector_size();
+    test_write_data_beyond_announced_count();
     test_short_first_read_chunk_is_error();
 
     if (g_failures == 0) {

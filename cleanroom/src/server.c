@@ -728,6 +728,11 @@ static void handle_write_sectors_data(
 ) {
     uint16_t bps = (srv->write_bps != 0U) ? srv->write_bps : OLNK_SECTOR_SIZE;
     uint16_t offset = 0U;
+    uint32_t remaining = (srv->write_bytes_received < srv->write_bytes_expected)
+                             ? (srv->write_bytes_expected - srv->write_bytes_received)
+                             : 0UL;
+    /* Only data within the announced range may be written; excess is still counted */
+    uint16_t wlen = ((uint32_t)len > remaining) ? (uint16_t)remaining : len;
 
     srv->write_bytes_received += (uint32_t)len;
 
@@ -735,7 +740,7 @@ static void handle_write_sectors_data(
         /* Complete any partial spill sector from a prior unaligned fragment */
         if (srv->write_spill_len > 0U) {
             uint16_t need = (uint16_t)(bps - srv->write_spill_len);
-            uint16_t take = (len < need) ? len : need;
+            uint16_t take = (wlen < need) ? wlen : need;
             memcpy(&srv->write_spill[srv->write_spill_len], buf, (size_t)take);
             srv->write_spill_len = (uint16_t)(srv->write_spill_len + take);
             offset = (uint16_t)(offset + take);
@@ -763,8 +768,8 @@ static void handle_write_sectors_data(
         }
 
         /* Write whole aligned sectors directly from RX buffer */
-        if ((srv->write_error_status == 0U) && (offset < len)) {
-            uint16_t avail = (uint16_t)(len - offset);
+        if ((srv->write_error_status == 0U) && (offset < wlen)) {
+            uint16_t avail = (uint16_t)(wlen - offset);
             uint16_t whole_secs = (uint16_t)(avail / bps);
             if (whole_secs > 0U) {
                 uint16_t xfer = 0U;
@@ -788,8 +793,8 @@ static void handle_write_sectors_data(
             }
 
             /* Save any trailing partial sector */
-            if ((srv->write_error_status == 0U) && (offset < len)) {
-                uint16_t rem = (uint16_t)(len - offset);
+            if ((srv->write_error_status == 0U) && (offset < wlen)) {
+                uint16_t rem = (uint16_t)(wlen - offset);
                 if (more_fragments && (rem <= (uint16_t)sizeof(srv->write_spill)) &&
                     (bps <= (uint16_t)sizeof(srv->write_spill))) {
                     memcpy(srv->write_spill, &buf[offset], (size_t)rem);
