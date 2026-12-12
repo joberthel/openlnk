@@ -2209,6 +2209,60 @@ static void test_write_with_large_sector_size(void) {
     bigsec_run(1024U, 1U, 4U);
 }
 
+/* Backend that reports fewer sectors than requested on the first chunk without an error. */
+static uint16_t short_first_read_sectors(
+    uint8_t unit, uint32_t lba, uint16_t count, uint8_t *buf, uint16_t *xfer, void *ud
+) {
+    (void)unit;
+    (void)lba;
+    (void)ud;
+    memset(buf, 0xEE, (size_t)count * 512U);
+    *xfer = (uint16_t)(count - 1U);
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static void test_short_first_read_chunk_is_error(void) {
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static lb_bus_t bus;
+    static bigsec_ctx_t ctx;
+    static uint8_t rx[8192U];
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_storage_ops_t ops;
+    olnk_sector_io_resp_t ior;
+    olnk_status_t st;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.bps = 512U;
+    memset(&ops, 0, sizeof(ops));
+    ops.drive_count = bigsec_drive_count;
+    ops.get_drive_info = bigsec_get_drive_info;
+    ops.read_sectors = short_first_read_sectors;
+    ops.user_data = &ctx;
+    memset(&bus, 0, sizeof(bus));
+    bus.srv = &srv;
+    bus.cli_baud = 9600UL;
+    bus.srv_baud = 9600UL;
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = lb_srv_write;
+    srv_tr.set_baud = lb_srv_set_baud;
+    srv_tr.user_data = &bus;
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = lb_cli_read;
+    cli_tr.write = lb_cli_write;
+    cli_tr.set_baud = lb_cli_set_baud;
+    cli_tr.user_data = &bus;
+    EXPECT_EQ_U32(olnk_server_init(&srv, srv_tr, ops), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_init(&cli, cli_tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_connect(&cli, 3U), OLNK_OK);
+
+    memset(&ior, 0, sizeof(ior));
+    st = olnk_client_read_sectors(&cli, 0U, 0xF8U, 0UL, 4U, 512U, rx, (uint32_t)sizeof(rx), &ior);
+    EXPECT_TRUE((st != OLNK_OK) || ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U));
+    EXPECT_TRUE(ior.status != OLNK_DOS_STATUS_DONE);
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -2227,6 +2281,7 @@ int main(void) {
     test_lpt_printer_redirection();
     test_read_failure_after_first_chunk_is_not_success();
     test_write_with_large_sector_size();
+    test_short_first_read_chunk_is_error();
 
     if (g_failures == 0) {
         printf("All libopenlnk C99 MS-DOS 6.22 protocol tests PASSED.\n");

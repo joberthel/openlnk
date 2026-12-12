@@ -621,6 +621,15 @@ static void handle_read_sectors(olnk_server_t *srv, const uint8_t *buf, uint16_t
         return;
     }
 
+    if (xfer != first_secs) {
+        /* Backend delivered fewer sectors than the frame size: never send stale buffer content. */
+        resp.status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_READ_FAULT);
+        resp.sectors_transferred = 0U;
+        (void)olnk_encode_sector_io_resp(&resp, srv->tx_ctrl_buf, sizeof(srv->tx_ctrl_buf), &out_len);
+        srv_queue_single_response(srv, (uint16_t)out_len);
+        return;
+    }
+
     srv->sectors_read_total += (uint32_t)xfer;
     srv->read_unit = req.unit;
     srv->read_bps = bps;

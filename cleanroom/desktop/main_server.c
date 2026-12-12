@@ -74,6 +74,8 @@ typedef struct {
     FILE *fp;
     vfat_dir_drive_t *vfat;
     char path[512];
+    uint64_t data_bytes;
+    uint32_t sector_size; /* BPB bytes/sector (512 unless superfloppy with other bps) */
     uint32_t raw_sectors;
     uint32_t partition_lba;
     uint32_t volume_sectors;
@@ -252,8 +254,8 @@ static olnk_printer_t file_printer_set_ops(file_printer_set_t *set) {
     return p;
 }
 
-static bool file_seek_sector(FILE *fp, uint32_t phys_lba) {
-    uint64_t byte_off = (uint64_t)phys_lba * (uint64_t)OLNK_SECTOR_SIZE;
+static bool file_seek_sector(FILE *fp, uint32_t phys_lba, uint32_t sector_size) {
+    uint64_t byte_off = (uint64_t)phys_lba * (uint64_t)sector_size;
 #if !defined(_WIN32)
     return fseeko(fp, (off_t)byte_off, SEEK_SET) == 0;
 #else
@@ -279,64 +281,92 @@ static uint64_t file_get_size(FILE *fp) {
 #endif
 }
 
-static bool file_drive_refresh_vbr(file_drive_slot_t *slot) {
+/* Re-reads the boot sector into a candidate and commits it to the slot only on success.
+ * keep_geometry: leave the slot untouched if the sector size would change, so a write that
+ * rewrites sector 0 cannot change the frame layout of the request still in flight. */
+static bool file_drive_refresh_vbr(file_drive_slot_t *slot, bool keep_geometry) {
+    file_drive_slot_t cand;
     uint8_t sec0[OLNK_SECTOR_SIZE];
     uint8_t vbr[OLNK_SECTOR_SIZE];
+    olnk_drive_info_t probe;
     uint32_t part_lba = 0UL;
     uint32_t part_sec = 0UL;
 
-    if ((slot == NULL) || (slot->fp == NULL) || (slot->raw_sectors == 0UL)) {
+    if ((slot == NULL) || (slot->fp == NULL) || (slot->data_bytes < OLNK_SECTOR_SIZE)) {
+        return false;
+    }
+    cand = *slot;
+
+    /* Sector 0 (first 512 bytes) is probed in 512-byte units. */
+    if (!file_seek_sector(cand.fp, 0UL, OLNK_SECTOR_SIZE) ||
+        (fread(sec0, 1U, OLNK_SECTOR_SIZE, cand.fp) != OLNK_SECTOR_SIZE)) {
         return false;
     }
 
-    if (!file_seek_sector(slot->fp, 0UL) ||
-        (fread(sec0, 1U, OLNK_SECTOR_SIZE, slot->fp) != OLNK_SECTOR_SIZE)) {
-        return false;
-    }
-
-    slot->partition_lba = 0UL;
-    slot->volume_sectors = slot->raw_sectors;
+    cand.sector_size = OLNK_SECTOR_SIZE;
+    cand.raw_sectors = (uint32_t)(cand.data_bytes / OLNK_SECTOR_SIZE);
+    cand.partition_lba = 0UL;
+    cand.volume_sectors = cand.raw_sectors;
     memcpy(vbr, sec0, OLNK_SECTOR_SIZE);
 
-    if (olnk_mbr_find_fat_partition(sec0, &part_lba, &part_sec)) {
-        if ((part_lba < slot->raw_sectors) &&
-            ((part_lba + part_sec) <= slot->raw_sectors)) {
-            if (file_seek_sector(slot->fp, part_lba) &&
-                (fread(vbr, 1U, OLNK_SECTOR_SIZE, slot->fp) == OLNK_SECTOR_SIZE)) {
-                slot->partition_lba = part_lba;
-                slot->volume_sectors = part_sec;
+    if (olnk_fat_parse_vbr(sec0, &probe) && (probe.bpb.bytes_per_sector != OLNK_SECTOR_SIZE)) {
+        /* Superfloppy with a non-512 BPB sector size: the whole image is in BPB sectors. */
+        cand.sector_size = probe.bpb.bytes_per_sector;
+        cand.raw_sectors = (uint32_t)(cand.data_bytes / cand.sector_size);
+        cand.volume_sectors = cand.raw_sectors;
+    } else if (olnk_mbr_find_fat_partition(sec0, &part_lba, &part_sec)) {
+        /* MBR partition LBAs are 512-byte units; only 512-byte-sector volumes are supported there. */
+        if ((part_lba < cand.raw_sectors) &&
+            ((part_lba + part_sec) <= cand.raw_sectors)) {
+            if (file_seek_sector(cand.fp, part_lba, OLNK_SECTOR_SIZE) &&
+                (fread(vbr, 1U, OLNK_SECTOR_SIZE, cand.fp) == OLNK_SECTOR_SIZE)) {
+                if (olnk_fat_parse_vbr(vbr, &probe) &&
+                    (probe.bpb.bytes_per_sector != OLNK_SECTOR_SIZE)) {
+                    fprintf(
+                        stderr,
+                        "[opensvr] ERROR: MBR-partitioned image with %u-byte sectors is not supported\n",
+                        (unsigned int)probe.bpb.bytes_per_sector
+                    );
+                    return false;
+                }
+                cand.partition_lba = part_lba;
+                cand.volume_sectors = part_sec;
             }
         }
     }
 
-    if (!olnk_fat_parse_vbr(vbr, &slot->info)) {
-        memset(&slot->info, 0, sizeof(slot->info));
-        slot->info.bpb.bytes_per_sector = OLNK_SECTOR_SIZE;
-        slot->info.bpb.sectors_per_cluster = 1U;
-        slot->info.bpb.reserved_sectors = 1U;
-        slot->info.bpb.num_fats = 2U;
-        slot->info.bpb.root_entries = 224U;
-        if (slot->volume_sectors <= 65535UL) {
-            slot->info.bpb.total_sectors_16 = (uint16_t)slot->volume_sectors;
+    if (!olnk_fat_parse_vbr(vbr, &cand.info)) {
+        memset(&cand.info, 0, sizeof(cand.info));
+        cand.info.bpb.bytes_per_sector = OLNK_SECTOR_SIZE;
+        cand.info.bpb.sectors_per_cluster = 1U;
+        cand.info.bpb.reserved_sectors = 1U;
+        cand.info.bpb.num_fats = 2U;
+        cand.info.bpb.root_entries = 224U;
+        if (cand.volume_sectors <= 65535UL) {
+            cand.info.bpb.total_sectors_16 = (uint16_t)cand.volume_sectors;
         } else {
-            slot->info.bpb.total_sectors_32 = slot->volume_sectors;
+            cand.info.bpb.total_sectors_32 = cand.volume_sectors;
         }
-        slot->info.bpb.media_descriptor = 0xF8U;
-        slot->info.bpb.sectors_per_fat = 9U;
-        slot->info.bpb.sectors_per_track = 17U;
-        slot->info.bpb.num_heads = 4U;
-        slot->info.total_sectors = slot->volume_sectors;
-        slot->info.drive_attrs = OLNK_DRIVE_ATTR_DEFAULT;
-        slot->info.present = true;
-        slot->info.ready = true;
-        memcpy(slot->info.volume_label, "OPENLNK    ", 12U);
-        memcpy(slot->info.filesystem_type, "FAT16   ", 9U);
+        cand.info.bpb.media_descriptor = 0xF8U;
+        cand.info.bpb.sectors_per_fat = 9U;
+        cand.info.bpb.sectors_per_track = 17U;
+        cand.info.bpb.num_heads = 4U;
+        cand.info.total_sectors = cand.volume_sectors;
+        cand.info.drive_attrs = OLNK_DRIVE_ATTR_DEFAULT;
+        cand.info.present = true;
+        cand.info.ready = true;
+        memcpy(cand.info.volume_label, "OPENLNK    ", 12U);
+        memcpy(cand.info.filesystem_type, "FAT16   ", 9U);
     }
 
-    if (slot->info.total_sectors > slot->volume_sectors) {
-        slot->info.total_sectors = slot->volume_sectors;
+    if (cand.info.total_sectors > cand.volume_sectors) {
+        cand.info.total_sectors = cand.volume_sectors;
     }
-    slot->info.write_protected = slot->write_protected;
+    cand.info.write_protected = cand.write_protected;
+    if (keep_geometry && (cand.sector_size != slot->sector_size)) {
+        return false;
+    }
+    *slot = cand;
     return true;
 }
 
@@ -386,7 +416,7 @@ static bool file_drive_attach(
     /* Strip Fixed-Size VHD 512-byte "conectix" footer if present */
     if ((fsize >= 1024ULL) && ((fsize % OLNK_SECTOR_SIZE) == 0ULL)) {
         uint32_t last_sec = (uint32_t)((fsize / OLNK_SECTOR_SIZE) - 1ULL);
-        if (file_seek_sector(slot->fp, last_sec) &&
+        if (file_seek_sector(slot->fp, last_sec, OLNK_SECTOR_SIZE) &&
             (fread(tail, 1U, OLNK_SECTOR_SIZE, slot->fp) == OLNK_SECTOR_SIZE) &&
             olnk_vhd_has_fixed_footer(tail)) {
             fsize -= OLNK_SECTOR_SIZE;
@@ -394,8 +424,8 @@ static bool file_drive_attach(
         }
     }
 
-    slot->raw_sectors = (uint32_t)(fsize / OLNK_SECTOR_SIZE);
-    if (!file_drive_refresh_vbr(slot)) {
+    slot->data_bytes = fsize;
+    if (!file_drive_refresh_vbr(slot, false)) {
         fprintf(stderr, "[opensvr] ERROR: Could not read boot sector from '%s'\n", path);
         fclose(slot->fp);
         slot->fp = NULL;
@@ -559,7 +589,7 @@ static uint16_t fset_build_bpb(
     if (set->slots[unit].vfat != NULL) {
         return vfat_dir_build_bpb(set->slots[unit].vfat, media_desc, out_bpb);
     }
-    (void)file_drive_refresh_vbr(&set->slots[unit]);
+    (void)file_drive_refresh_vbr(&set->slots[unit], false);
     *out_bpb = set->slots[unit].info.bpb;
     return OLNK_DOS_STATUS_DONE;
 }
@@ -591,8 +621,8 @@ static uint16_t fset_read_sectors(
     if ((end_lba < start_lba) || (end_lba > slot->volume_sectors)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_SECTOR_NOT_FOUND);
     }
-    byte_len = (size_t)sector_count * OLNK_SECTOR_SIZE;
-    if (!file_seek_sector(slot->fp, slot->partition_lba + start_lba) ||
+    byte_len = (size_t)sector_count * slot->sector_size;
+    if (!file_seek_sector(slot->fp, slot->partition_lba + start_lba, slot->sector_size) ||
         (fread(out_buf, 1U, byte_len, slot->fp) != byte_len)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_READ_FAULT);
     }
@@ -633,8 +663,8 @@ static uint16_t fset_write_sectors(
     if ((end_lba < start_lba) || (end_lba > slot->volume_sectors)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_SECTOR_NOT_FOUND);
     }
-    byte_len = (size_t)sector_count * OLNK_SECTOR_SIZE;
-    if (!file_seek_sector(slot->fp, slot->partition_lba + start_lba) ||
+    byte_len = (size_t)sector_count * slot->sector_size;
+    if (!file_seek_sector(slot->fp, slot->partition_lba + start_lba, slot->sector_size) ||
         (fwrite(in_buf, 1U, byte_len, slot->fp) != byte_len) ||
         (fflush(slot->fp) != 0)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
@@ -642,14 +672,14 @@ static uint16_t fset_write_sectors(
     if (verify) {
         static uint8_t verify_buf[OLNK_MAX_PAYLOAD_SIZE];
         if ((byte_len <= sizeof(verify_buf)) &&
-            (!file_seek_sector(slot->fp, slot->partition_lba + start_lba) ||
+            (!file_seek_sector(slot->fp, slot->partition_lba + start_lba, slot->sector_size) ||
              (fread(verify_buf, 1U, byte_len, slot->fp) != byte_len) ||
              (memcmp(verify_buf, in_buf, byte_len) != 0))) {
             return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
         }
     }
     if (start_lba == 0UL) {
-        (void)file_drive_refresh_vbr(slot);
+        (void)file_drive_refresh_vbr(slot, true);
     }
     if (out_xfer != NULL) {
         *out_xfer = sector_count;
@@ -660,7 +690,7 @@ static uint16_t fset_write_sectors(
 static uint16_t fset_set_mid(uint8_t unit, const olnk_generic_ioctl_mid_t *mid, void *ud) {
     file_drive_set_t *set = (file_drive_set_t *)ud;
     file_drive_slot_t *slot;
-    uint8_t vbr[OLNK_SECTOR_SIZE];
+    uint8_t vbr[4096]; /* largest BPB sector size */
 
     if ((set == NULL) || (mid == NULL) || (unit >= OLNK_MAX_DRIVES) || (!set->slots[unit].present)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
@@ -672,21 +702,21 @@ static uint16_t fset_set_mid(uint8_t unit, const olnk_generic_ioctl_mid_t *mid, 
     if (slot->write_protected) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_PROTECT);
     }
-    if (!file_seek_sector(slot->fp, slot->partition_lba) ||
-        (fread(vbr, 1U, OLNK_SECTOR_SIZE, slot->fp) != OLNK_SECTOR_SIZE)) {
+    if (!file_seek_sector(slot->fp, slot->partition_lba, slot->sector_size) ||
+        (fread(vbr, 1U, slot->sector_size, slot->fp) != slot->sector_size)) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_READ_FAULT);
     }
     if (vbr[38] == 0x29U) {
         olnk_write_u32_le(&vbr[39], mid->serial_number);
         memcpy(&vbr[43], mid->volume_label, 11U);
         memcpy(&vbr[54], mid->filesystem_type, 8U);
-        if (!file_seek_sector(slot->fp, slot->partition_lba) ||
-            (fwrite(vbr, 1U, OLNK_SECTOR_SIZE, slot->fp) != OLNK_SECTOR_SIZE) ||
+        if (!file_seek_sector(slot->fp, slot->partition_lba, slot->sector_size) ||
+            (fwrite(vbr, 1U, slot->sector_size, slot->fp) != slot->sector_size) ||
             (fflush(slot->fp) != 0)) {
             return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
         }
     }
-    (void)file_drive_refresh_vbr(slot);
+    (void)file_drive_refresh_vbr(slot, true);
     return OLNK_DOS_STATUS_DONE;
 }
 
@@ -777,6 +807,121 @@ static bool st_cli_set_baud(uint32_t baud, void *ud) {
     return true;
 }
 
+/* Image backend with a 1024-byte BPB sector size: LBAs, lengths and writes must use bps units. */
+static int run_large_sector_image_test(void) {
+    char path[600];
+    const char *tmp_dir;
+    static uint8_t img[1024U * 32U];
+    static uint8_t buf[1024U * 3U];
+    static file_drive_set_t set;
+    uint8_t exp[1024];
+    uint16_t xfer = 0U;
+    uint32_t lba;
+    size_t i;
+    FILE *fp;
+    int rc = 0;
+
+    tmp_dir = getenv("TMPDIR");
+    if ((tmp_dir == NULL) || (tmp_dir[0] == '\0')) {
+        tmp_dir = getenv("TEMP");
+    }
+    if ((tmp_dir == NULL) || (tmp_dir[0] == '\0')) {
+        tmp_dir = getenv("TMP");
+    }
+    if ((tmp_dir == NULL) || (tmp_dir[0] == '\0') || (strlen(tmp_dir) > 400U)) {
+        tmp_dir = ".";
+    }
+    snprintf(path, sizeof(path), "%s/opensvr_st_%lx_%lx.img", tmp_dir,
+             (unsigned long)time(NULL), (unsigned long)clock());
+
+    memset(img, 0, sizeof(img));
+    olnk_fat_build_synthetic_vbr(img, 32UL, 0xF0U, "BIG_SECTOR", 0x01020304UL);
+    olnk_write_u16_le(&img[11], 1024U);
+    for (lba = 1UL; lba < 32UL; ++lba) {
+        memset(&img[lba * 1024UL], (int)(0x40UL + lba), 1024U);
+    }
+    fp = fopen(path, "wb");
+    if ((fp == NULL) || (fwrite(img, 1U, sizeof(img), fp) != sizeof(img))) {
+        if (fp != NULL) {
+            fclose(fp);
+        }
+        return 20;
+    }
+    fclose(fp);
+
+    memset(&set, 0, sizeof(set));
+    if (!file_drive_attach(&set, 0U, path, false)) {
+        (void)remove(path);
+        return 21;
+    }
+    if ((set.slots[0].info.bpb.bytes_per_sector != 1024U) || (set.slots[0].sector_size != 1024U) ||
+        (set.slots[0].volume_sectors != 32UL)) {
+        rc = 22;
+    } else if ((fset_read_sectors(0U, 2U, 3U, buf, &xfer, &set) != OLNK_DOS_STATUS_DONE) || (xfer != 3U)) {
+        rc = 23;
+    } else {
+        for (i = 0U; i < 3U; ++i) {
+            memset(exp, (int)(0x40U + 2U + i), sizeof(exp));
+            if (memcmp(&buf[i * 1024U], exp, sizeof(exp)) != 0) {
+                rc = 24;
+            }
+        }
+    }
+    if (rc == 0) {
+        memset(buf, 0xA5, 1024U * 2U);
+        if ((fset_write_sectors(0U, 10U, 2U, buf, &xfer, true, &set) != OLNK_DOS_STATUS_DONE) || (xfer != 2U)) {
+            rc = 25;
+        } else if (fset_read_sectors(0U, 30U, 3U, buf, &xfer, &set) == OLNK_DOS_STATUS_DONE) {
+            rc = 26; /* past end of the 32-sector volume */
+        }
+    }
+    if (rc == 0) {
+        /* Multi-frame write whose first frame rewrites sector 0 with a 512-byte-sector VBR:
+         * the sector size must stay 1024 so the next frame is not over-read. */
+        memset(buf, 0x5A, sizeof(buf));
+        olnk_fat_build_synthetic_vbr(buf, 32UL, 0xF0U, "BIG_SECTOR", 0x01020304UL);
+        if ((fset_write_sectors(0U, 0U, 1U, buf, &xfer, false, &set) != OLNK_DOS_STATUS_DONE) || (xfer != 1U)) {
+            rc = 29;
+        } else if (set.slots[0].sector_size != 1024U) {
+            rc = 30;
+        } else {
+            memset(buf, 0x77, 1024U * 2U);
+            if ((fset_write_sectors(0U, 1U, 2U, buf, &xfer, false, &set) != OLNK_DOS_STATUS_DONE) || (xfer != 2U)) {
+                rc = 31;
+            }
+        }
+    }
+    fclose(set.slots[0].fp);
+    set.slots[0].fp = NULL;
+    if (rc == 0) {
+        fp = fopen(path, "rb");
+        if ((fp == NULL) || (fread(img, 1U, sizeof(img), fp) != sizeof(img))) {
+            rc = 27;
+        } else {
+            for (lba = 1UL; lba <= 3UL; ++lba) { /* untouched beyond the request */
+                uint8_t want = (uint8_t)((lba < 3UL) ? 0x77UL : 0x43UL);
+                if ((img[lba * 1024UL] != want) || (img[lba * 1024UL + 1023UL] != want)) {
+                    rc = 32;
+                }
+            }
+            for (lba = 9UL; lba <= 12UL; ++lba) {
+                uint8_t want = (uint8_t)(((lba == 10UL) || (lba == 11UL)) ? 0xA5UL : (0x40UL + lba));
+                if ((img[lba * 1024UL] != want) || (img[lba * 1024UL + 1023UL] != want)) {
+                    rc = 28;
+                }
+            }
+        }
+        if (fp != NULL) {
+            fclose(fp);
+        }
+    }
+    (void)remove(path);
+    if (rc != 0) {
+        fprintf(stderr, "self-test FAIL: 1024-byte-sector image backend (%d)\n", rc);
+    }
+    return rc;
+}
+
 static int run_self_test(void) {
     static uint8_t disk_a[OLNK_SECTOR_SIZE * 64U];
     static uint8_t disk_b[OLNK_SECTOR_SIZE * 64U];
@@ -795,6 +940,12 @@ static int run_self_test(void) {
     uint32_t total_rx = 0UL;
     bool more = false;
     size_t i;
+    int rc;
+
+    rc = run_large_sector_image_test();
+    if (rc != 0) {
+        return rc;
+    }
 
     memset(&lb, 0, sizeof(lb));
     memset(disk_a, 0, sizeof(disk_a));
