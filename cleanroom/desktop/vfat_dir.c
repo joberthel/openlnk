@@ -34,6 +34,7 @@
 #else /* POSIX (macOS / Linux) */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -130,6 +131,7 @@ struct vfat_dir_drive {
     uint64_t last_scan_ms;
     bool media_changed_pending;
     bool has_in_flight_writes;
+    bool sync_collision;        /* DOS entry skipped this sync: host path occupied/unusable */
 };
 
 /* =========================================================================
@@ -179,6 +181,92 @@ static void vfat_host_mkdir(const char *path) {
     (void)_mkdir(path);
 #else
     (void)mkdir(path, 0755);
+#endif
+}
+
+/* Host path classification that never follows symlinks / reparse points. */
+enum {
+    VFAT_HOST_NONE = 0,   /* Nothing there */
+    VFAT_HOST_DIR = 1,    /* Real directory */
+    VFAT_HOST_FILE = 2,   /* Regular file */
+    VFAT_HOST_OTHER = 3   /* Symlink, reparse point, device, unknown error */
+};
+
+static int vfat_host_kind(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+        DWORD e = GetLastError();
+        return ((e == ERROR_FILE_NOT_FOUND) || (e == ERROR_PATH_NOT_FOUND)) ? VFAT_HOST_NONE : VFAT_HOST_OTHER;
+    }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0UL) {
+        return VFAT_HOST_OTHER;
+    }
+    return ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0UL) ? VFAT_HOST_DIR : VFAT_HOST_FILE;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return (errno == ENOENT) ? VFAT_HOST_NONE : VFAT_HOST_OTHER;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return VFAT_HOST_DIR;
+    }
+    return S_ISREG(st.st_mode) ? VFAT_HOST_FILE : VFAT_HOST_OTHER;
+#endif
+}
+
+/* Warn (stderr) once per path about a DOS entry that cannot be synced because the host
+ * path is occupied (symlink, untracked entry) or unusable. Bounded: after 16 distinct paths
+ * a single "suppressed" notice is printed and further warnings are dropped. */
+static void vfat_warn_collision(const char *host_path) {
+    static char seen[16][VFAT_MAX_PATH];
+    static unsigned int seen_count = 0U;
+    static bool suppressed_notice = false;
+    unsigned int i;
+    for (i = 0U; i < seen_count; ++i) {
+        if (strcmp(seen[i], host_path) == 0) {
+            return;
+        }
+    }
+    if (seen_count >= 16U) {
+        if (!suppressed_notice) {
+            suppressed_notice = true;
+            fprintf(stderr, "opensvr: further host path collision warnings suppressed\n");
+        }
+        return;
+    }
+    snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
+    seen_count += 1U;
+    fprintf(stderr,
+            "opensvr: DOS entry for '%s' not synced: host path is occupied (symlink or host-created entry) "
+            "or cannot be created; it will be replaced by the host view\n",
+            host_path);
+}
+
+static FILE *vfat_open_new_tmp(const char *tmp_path) {
+#if defined(_WIN32)
+    int kind = vfat_host_kind(tmp_path);
+    if (kind != VFAT_HOST_NONE) {
+        if (kind != VFAT_HOST_FILE) {
+            return NULL;
+        }
+        (void)DeleteFileA(tmp_path);
+    }
+    return fopen(tmp_path, "wb");
+#else
+    int fd;
+    (void)unlink(tmp_path); /* removes a stale file or a planted symlink itself */
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
+    if (fd < 0) {
+        return NULL;
+    }
+    {
+        FILE *fp = fdopen(fd, "wb");
+        if (fp == NULL) {
+            close(fd);
+        }
+        return fp;
+    }
 #endif
 }
 
@@ -1143,7 +1231,15 @@ static bool vfat_write_chain_to_host_file(
         return false;
     }
 
-    fp = fopen(tmp_path, "wb");
+    {
+        /* Never replace a symlink (or directory) at the destination. */
+        int kind = vfat_host_kind(host_path);
+        if ((kind != VFAT_HOST_NONE) && (kind != VFAT_HOST_FILE)) {
+            return false;
+        }
+    }
+
+    fp = vfat_open_new_tmp(tmp_path);
     if (fp == NULL) {
         return false;
     }
@@ -1277,7 +1373,17 @@ static void vfat_sync_walk_dir(
                     continue;
                 }
                 if (tn == NULL) {
-                    vfat_host_mkdir(host_child);
+                    /* Adopt only a real directory; never follow a symlink or reuse a file. */
+                    int kind = vfat_host_kind(host_child);
+                    if (kind == VFAT_HOST_NONE) {
+                        vfat_host_mkdir(host_child);
+                        kind = vfat_host_kind(host_child);
+                    }
+                    if (kind != VFAT_HOST_DIR) {
+                        vfat_warn_collision(host_child);
+                        drv->sync_collision = true;
+                        continue;
+                    }
                     tn = vfat_add_tracked(drv, dos_rel, host_child, true, fclus, 0UL, drv->write_gen);
                 } else {
                     tn->seen_in_walk = true;
@@ -1296,6 +1402,12 @@ static void vfat_sync_walk_dir(
                 }
 
                 if (tn == NULL) {
+                    /* An untracked host entry of the same name is never overwritten. */
+                    if (vfat_host_kind(host_child) != VFAT_HOST_NONE) {
+                        vfat_warn_collision(host_child);
+                        drv->sync_collision = true;
+                        continue;
+                    }
                     if (vfat_write_chain_to_host_file(drv, fclus, fsize, host_child)) {
                         (void)vfat_add_tracked(drv, dos_rel, host_child, false, fclus, fsize, max_gen);
                     }
@@ -1335,6 +1447,7 @@ static void vfat_sync_to_host(vfat_dir_drive_t *drv) {
     if (drv->read_only) {
         return;
     }
+    drv->sync_collision = false;
 
     for (i = 0U; i < drv->tracked_count; ++i) {
         drv->tracked[i].seen_in_walk = false;
@@ -1383,7 +1496,9 @@ static void vfat_sync_to_host(vfat_dir_drive_t *drv) {
     drv->has_in_flight_writes = any_in_flight;
 
     /* Update expected host fingerprint so our own DOS writes never trigger MEDIA_CHANGED */
-    if (!any_in_flight) {
+    /* After a collision keep the old fingerprint so the next media check sees the host
+     * change and rebuilds from the host (host wins). */
+    if ((!any_in_flight) && (!drv->sync_collision)) {
         drv->host_fingerprint = compute_host_fingerprint(drv->root_path, NULL);
         drv->last_scan_ms = vfat_now_ms();
     }

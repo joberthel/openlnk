@@ -30,6 +30,8 @@
 #include <windows.h>
 #include <direct.h>
 #else
+#include <dirent.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -150,6 +152,217 @@ static void remove_temp_dir(const char *dir_path) {
 #endif
 }
 
+#ifndef _WIN32
+static bool read_host_file(const char *dir_path, const char *filename, char *out, size_t cap) {
+    char full_path[1024];
+    FILE *fp;
+    size_t n;
+    snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, filename);
+    fp = fopen(full_path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    n = fread(out, 1U, cap - 1U, fp);
+    out[n] = '\0';
+    fclose(fp);
+    return true;
+}
+
+static size_t count_dir_entries(const char *dir_path) {
+    DIR *dp = opendir(dir_path);
+    struct dirent *de;
+    size_t n = 0U;
+    if (dp == NULL) {
+        return 0U;
+    }
+    while ((de = readdir(dp)) != NULL) {
+        if ((strcmp(de->d_name, ".") != 0) && (strcmp(de->d_name, "..") != 0)) {
+            n += 1U;
+        }
+    }
+    closedir(dp);
+    return n;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_dirent(uint8_t *p, const char *name83, uint8_t attr, uint16_t cluster, uint32_t size) {
+    memset(p, 0, 32U);
+    memcpy(p, name83, 11U);
+    p[11] = attr;
+    put_le16(&p[26], cluster);
+    put_le16(&p[28], (uint16_t)(size & 0xFFFFU));
+    put_le16(&p[30], (uint16_t)(size >> 16));
+}
+
+/* F7: DOS creating LINK/ and LINK/TEST.TXT must not write through a hidden host symlink. */
+static void test_symlink_not_followed(void) {
+    char base[512];
+    char share[600];
+    char outside[600];
+    char link_path[700];
+    char buf[64];
+    vfat_dir_drive_t *drv;
+    olnk_drive_info_t info;
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint32_t fat1, fat2, root, data;
+    uint16_t spf, spc;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    snprintf(outside, sizeof(outside), "%s/outside", base);
+    snprintf(link_path, sizeof(link_path), "%s/LINK", share);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    EXPECT_TRUE(mkdir(outside, 0755) == 0);
+    EXPECT_TRUE(write_host_file(outside, "TEST.TXT", "ORIG"));
+    EXPECT_TRUE(symlink("../outside", link_path) == 0);
+
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        memset(&info, 0, sizeof(info));
+        EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+        spf = info.bpb.sectors_per_fat;
+        spc = info.bpb.sectors_per_cluster;
+        fat1 = info.bpb.reserved_sectors;
+        fat2 = fat1 + spf;
+        root = fat2 + spf;
+        data = root + (((uint32_t)info.bpb.root_entries * 32U) / 512U);
+
+        /* Dir LINK at cluster 200 containing TEST.TXT (cluster 201, 5 bytes). */
+        memset(sec, 0, sizeof(sec));
+        memcpy(sec, "PWNED", 5U);
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, data + (201UL - 2UL) * spc, 1U, sec, &xfer, false),
+                      OLNK_DOS_STATUS_DONE);
+        memset(sec, 0, sizeof(sec));
+        put_dirent(&sec[0], "TEST    TXT", 0x20U, 201U, 5UL);
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, data + (200UL - 2UL) * spc, 1U, sec, &xfer, false),
+                      OLNK_DOS_STATUS_DONE);
+        EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+        put_le16(&sec[200U * 2U], 0xFFFFU);
+        put_le16(&sec[201U * 2U], 0xFFFFU);
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat1, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat2, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+        /* Root is empty (LINK is hidden), so entry 0 is free. */
+        EXPECT_EQ_U32(vfat_dir_read_sectors(drv, root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+        put_dirent(&sec[0], "LINK       ", 0x10U, 200U, 0UL);
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+        vfat_dir_close(drv);
+    }
+
+    EXPECT_TRUE(read_host_file(outside, "TEST.TXT", buf, sizeof(buf)));
+    EXPECT_TRUE(strcmp(buf, "ORIG") == 0);
+    EXPECT_EQ_U32(count_dir_entries(outside), 1U);
+
+    remove_host_file(outside, "TEST.TXT");
+    remove_host_file(share, "LINK");
+    (void)rmdir(outside);
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
+
+/* DOS creates a 5-byte file "PWNED" named name83 in the (empty) root via raw FAT16 writes. */
+static void dos_create_root_file(vfat_dir_drive_t *drv, const char *name83, const char *late_dir, const char *late_name) {
+    olnk_drive_info_t info;
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint32_t fat1, fat2, root, data;
+
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+    fat1 = info.bpb.reserved_sectors;
+    fat2 = fat1 + info.bpb.sectors_per_fat;
+    root = fat2 + info.bpb.sectors_per_fat;
+    data = root + (((uint32_t)info.bpb.root_entries * 32U) / 512U);
+
+    memset(sec, 0, sizeof(sec));
+    memcpy(sec, "PWNED", 5U);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, data + (201UL - 2UL) * info.bpb.sectors_per_cluster, 1U, sec,
+                                         &xfer, false), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, fat1, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    put_le16(&sec[201U * 2U], 0xFFFFU);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat1, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, fat2, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    put_dirent(&sec[0], name83, 0x20U, 201U, 5UL);
+    if (late_name != NULL) {
+        /* Host creates the file after the last collision-free sync, just before DOS commits the entry. */
+        EXPECT_TRUE(write_host_file(late_dir, late_name, "HOST"));
+    }
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+}
+
+static void expect_media_changed(vfat_dir_drive_t *drv) {
+    olnk_drive_info_t info;
+    uint8_t status = 0U;
+    sleep_ms(200U); /* past VFAT_RESCAN_MIN_MS */
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_media_check(drv, 0xF8U, &status, &info), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(status, OLNK_MEDIA_CHANGED);
+}
+
+/* DOS file colliding with a hidden file symlink or a host-created file: host wins, nothing overwritten. */
+static void test_file_collisions(void) {
+    char base[512];
+    char share[600];
+    char outside[600];
+    char path[700];
+    char buf[64];
+    vfat_dir_drive_t *drv;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    snprintf(outside, sizeof(outside), "%s/outside", base);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    EXPECT_TRUE(mkdir(outside, 0755) == 0);
+    EXPECT_TRUE(write_host_file(outside, "TEST.TXT", "ORIG"));
+
+    /* File symlink: share/FOO.TXT -> ../outside/TEST.TXT */
+    snprintf(path, sizeof(path), "%s/FOO.TXT", share);
+    EXPECT_TRUE(symlink("../outside/TEST.TXT", path) == 0);
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        dos_create_root_file(drv, "FOO     TXT", NULL, NULL);
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(read_host_file(outside, "TEST.TXT", buf, sizeof(buf)));
+    EXPECT_TRUE(strcmp(buf, "ORIG") == 0);
+    EXPECT_EQ_U32(count_dir_entries(outside), 1U);
+    remove_host_file(share, "FOO.TXT");
+
+    /* Untracked host file created after open; DOS creates the same name. */
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        dos_create_root_file(drv, "HOSTF   TXT", share, "HOSTF.TXT");
+        EXPECT_TRUE(read_host_file(share, "HOSTF.TXT", buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "HOST") == 0);
+        expect_media_changed(drv); /* detection must still work after a collision */
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(read_host_file(share, "HOSTF.TXT", buf, sizeof(buf)));
+    EXPECT_TRUE(strcmp(buf, "HOST") == 0);
+    EXPECT_EQ_U32(count_dir_entries(share), 1U);
+
+    remove_host_file(share, "HOSTF.TXT");
+    remove_host_file(outside, "TEST.TXT");
+    (void)rmdir(outside);
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
+#endif
+
 int main(void) {
     char dir_path[512];
     vfat_dir_drive_t *drv = NULL;
@@ -203,6 +416,11 @@ int main(void) {
         vfat_dir_close(drv);
         drv = NULL;
     }
+
+#ifndef _WIN32
+    test_symlink_not_followed();
+    test_file_collisions();
+#endif
 
     remove_host_file(dir_path, "ADDED.TXT");
     remove_host_file(dir_path, "SAMPLE.TXT");
