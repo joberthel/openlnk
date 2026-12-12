@@ -245,13 +245,13 @@ DEVICE=C:\OPENLNK\OPENLNK.SYS /COM1 /BAUD:115200 /DRIVES:4
 Replaces `INTERSVR.EXE`:
 
 ```bat
-OPENSVR C: /COM1
+OPENSVR /COM1
 OPENSVR A: C: D: /COM2 /RO
 ```
 
 | Switch | Default | Description |
 | :--- | :--- | :--- |
-| `A:` `C:` … | `C:` | Drives to share (hard disks, floppies, RAM drives) |
+| `A:` `C:` … | all local drives | Drives to share (hard disks, floppies, RAM drives). Without any, it shares all local drives like `INTERSVR`, leaving out network, CD-ROM and `SUBST` drives |
 | `/COM1` … `/COM4` | `COM1` | Serial port |
 | `/BAUD:<rate>` | `115200` | Maximum speed |
 | `/RO` | off | Write-protect |

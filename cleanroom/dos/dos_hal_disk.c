@@ -126,7 +126,87 @@ static uint8_t watcom_ioctl_get_media_id(uint16_t drive_1based, void *buf);
     parm [bx] [dx]                      \
     value [al]                          \
     modify [ax cx];
+
+/* INT 21h AX=4408h: is drive BL (1-based) removable? AX = 0 removable,
+ * 1 fixed. Only error 0Fh (invalid drive) returns 0FFFFh: drivers that do
+ * not support this call (e.g. VDISK.SYS RAM disks) fail with 01h and are
+ * treated as fixed drives (seen on hardware). */
+static uint16_t watcom_ioctl_removable(uint16_t drive_1based);
+#pragma aux watcom_ioctl_removable = \
+    "mov ax, 4408h"                  \
+    "int 21h"                        \
+    "jnc rm_ok"                      \
+    "cmp ax, 0fh"                    \
+    "mov ax, 1"                      \
+    "jne rm_ok"                      \
+    "mov ax, 0ffffh"                 \
+    "rm_ok:"                         \
+    parm [bx]                        \
+    value [ax]                       \
+    modify [ax dx];
+
+/* INT 21h AX=4409h: device attribute word in DX (0 on error) */
+static uint16_t watcom_ioctl_remote(uint16_t drive_1based);
+#pragma aux watcom_ioctl_remote = \
+    "mov ax, 4409h"               \
+    "int 21h"                     \
+    "jnc rt_ok"                   \
+    "xor dx, dx"                  \
+    "rt_ok:"                      \
+    parm [bx]                     \
+    value [dx]                    \
+    modify [ax dx];
+
+/* INT 21h AX=440Eh: active letter (1-based) of the device, 0 = only one */
+static uint8_t watcom_ioctl_logical_map(uint16_t drive_1based);
+#pragma aux watcom_ioctl_logical_map = \
+    "mov ax, 440eh"                    \
+    "int 21h"                          \
+    "jnc lm_ok"                        \
+    "xor al, al"                       \
+    "lm_ok:"                           \
+    parm [bx]                          \
+    value [al]                         \
+    modify [ax];
 #endif /* __WATCOMC__ && __DOS__ */
+
+static uint8_t hw_drive_query(olnk_dos_disk_set_t *set, uint8_t drive) {
+    if (set->hooks.drive_query != NULL) {
+        return set->hooks.drive_query(drive, set->hooks.ctx);
+    }
+#if defined(__WATCOMC__) && defined(__DOS__)
+    {
+        uint16_t d1 = (uint16_t)drive + 1U;
+        uint16_t rm = watcom_ioctl_removable(d1);
+        uint16_t attr;
+        uint8_t active;
+        uint8_t flags;
+
+        if (rm == 0xFFFFU) {
+            return 0U;
+        }
+        flags = (uint8_t)OLNK_DOS_DRIVE_VALID;
+        if (rm == 0U) {
+            flags = (uint8_t)(flags | OLNK_DOS_DRIVE_REMOVABLE);
+        }
+        attr = watcom_ioctl_remote(d1);
+        if ((attr & 0x1000U) != 0U) {
+            flags = (uint8_t)(flags | OLNK_DOS_DRIVE_REMOTE);
+        }
+        if ((attr & 0x8000U) != 0U) {
+            flags = (uint8_t)(flags | OLNK_DOS_DRIVE_SUBST);
+        }
+        active = watcom_ioctl_logical_map(d1);
+        if ((active != 0U) && (active != (uint8_t)d1)) {
+            flags = (uint8_t)(flags | OLNK_DOS_DRIVE_ALIAS);
+        }
+        return flags;
+    }
+#else
+    (void)drive;
+    return 0U;
+#endif
+}
 
 static uint16_t hw_abs_read(
     olnk_dos_disk_set_t *set,
@@ -371,6 +451,37 @@ bool olnk_dos_disk_add_unit(olnk_dos_disk_set_t *set, uint8_t unit) {
     }
     (void)probe_unit_vbr(set, unit);
     return true;
+}
+
+uint8_t olnk_dos_disk_add_all_local(olnk_dos_disk_set_t *set) {
+    uint8_t unit;
+    uint8_t added = 0U;
+
+    if (set == NULL) {
+        return 0U;
+    }
+    for (unit = 0U; unit < OLNK_MAX_DRIVES; ++unit) {
+        uint8_t flags = hw_drive_query(set, unit);
+        if (((flags & OLNK_DOS_DRIVE_VALID) == 0U) ||
+            ((flags & (OLNK_DOS_DRIVE_REMOTE | OLNK_DOS_DRIVE_SUBST | OLNK_DOS_DRIVE_ALIAS)) != 0U)) {
+            continue;
+        }
+        if ((flags & OLNK_DOS_DRIVE_REMOVABLE) != 0U) {
+            /* Probed lazily by get_info/media_check on first access */
+            set->enabled[unit] = true;
+            set->info[unit].present = true;
+            set->info[unit].ready = false;
+            set->info[unit].drive_attrs = OLNK_DRIVE_ATTR_DEFAULT;
+            set->info[unit].write_protected = set->read_only;
+            if ((uint8_t)(unit + 1U) > set->drive_count) {
+                set->drive_count = (uint8_t)(unit + 1U);
+            }
+        } else {
+            (void)olnk_dos_disk_add_unit(set, unit);
+        }
+        added = (uint8_t)(added + 1U);
+    }
+    return added;
 }
 
 /* =========================================================================

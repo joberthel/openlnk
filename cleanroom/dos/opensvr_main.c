@@ -45,6 +45,7 @@ static void print_dos_usage(void) {
     olnk_dos_puts(
         "OPENSVR " OLNK_VERSION_STRING " (libopenlnk 16-bit Real-Mode MS-DOS 6.22 server)\n"
         "Usage: OPENSVR [drives...] [/COM1../COM4] [/BAUD:rate] [/RO] [/BURST]\n"
+        "  No drives: all local drives\n"
         "Example: OPENSVR C: /COM1 /BAUD:115200\n"
     );
 }
@@ -94,7 +95,10 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
 
     g_dos_disks.read_only = read_only;
     if (!explicit_drives) {
-        (void)olnk_dos_disk_add_unit(&g_dos_disks, 2U); /* Default: C: */
+        /* Like INTERSVR: no drive arguments = all local drives */
+        if (olnk_dos_disk_add_all_local(&g_dos_disks) == 0U) {
+            (void)olnk_dos_disk_add_unit(&g_dos_disks, 2U); /* fallback: C: */
+        }
     }
     {
         uint8_t u;
@@ -134,6 +138,18 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
         olnk_dos_puts(", READ-ONLY");
     }
     olnk_dos_puts(")\n");
+    olnk_dos_puts("Sharing:");
+    {
+        uint8_t u;
+        for (u = 0U; u < OLNK_MAX_DRIVES; ++u) {
+            if (g_dos_disks.enabled[u]) {
+                olnk_dos_putc(' ');
+                olnk_dos_putc((char)('A' + (char)u));
+                olnk_dos_putc(':');
+            }
+        }
+    }
+    olnk_dos_putc('\n');
 
 #if defined(__WATCOMC__) && defined(__DOS__)
     olnk_dos_puts("Press ESC or Q to exit.\n");

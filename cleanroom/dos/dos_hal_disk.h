@@ -18,10 +18,20 @@
 extern "C" {
 #endif
 
-/* Injectable raw INT 25h/26h hooks for host unit testing */
+/* olnk_dos_drive_query_t result flags */
+#define OLNK_DOS_DRIVE_VALID      0x01U  /* drive letter exists (INT 21h 4408h) */
+#define OLNK_DOS_DRIVE_REMOVABLE  0x02U  /* removable media, e.g. floppy */
+#define OLNK_DOS_DRIVE_REMOTE     0x04U  /* network / CD-ROM redirector (4409h) */
+#define OLNK_DOS_DRIVE_SUBST      0x08U  /* SUBST alias (4409h) */
+#define OLNK_DOS_DRIVE_ALIAS      0x10U  /* inactive letter of a shared device,
+                                            e.g. B: with one floppy (440Eh) */
+
+/* Injectable raw INT 25h/26h (and drive query) hooks for host unit testing */
 typedef struct {
     uint16_t (*abs_read)(uint8_t drive, uint32_t start_lba, uint16_t count, uint8_t *buf, void *ctx);
     uint16_t (*abs_write)(uint8_t drive, uint32_t start_lba, uint16_t count, const uint8_t *buf, void *ctx);
+    /* Returns OLNK_DOS_DRIVE_* flags for 0-based `drive`; NULL = real INT 21h */
+    uint8_t (*drive_query)(uint8_t drive, void *ctx);
     void *ctx;
 } olnk_dos_disk_hooks_t;
 
@@ -49,6 +59,15 @@ void olnk_dos_disk_init(
  * Reads sector 0 (VBR) to populate FAT12/FAT16 BPB metadata if media is ready.
  */
 bool olnk_dos_disk_add_unit(olnk_dos_disk_set_t *set, uint8_t unit);
+
+/**
+ * Enable every local DOS drive, like INTERSVR without drive arguments.
+ * Skips letters that do not exist, network/CD-ROM and SUBST drives, and
+ * inactive aliases (B: on a one-floppy PC, which would make DOS prompt for a
+ * disk). Removable drives are probed on first access, not here, so an empty
+ * floppy drive does not delay start-up. Returns the number of drives added.
+ */
+uint8_t olnk_dos_disk_add_all_local(olnk_dos_disk_set_t *set);
 
 /**
  * Return an olnk_storage_ops_t vtable backed by MS-DOS INT 25h / INT 26h.

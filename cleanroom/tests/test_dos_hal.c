@@ -457,6 +457,7 @@ static void test_dos_disk_hal_int25_26(void) {
     g_mock_disk.ready = true;
     build_fat16_vbr(g_mock_disk.sectors[0], SIM_DISK_SECTORS, 0x12345678UL, "DOS16VOL   ");
 
+    memset(&hooks, 0, sizeof(hooks));
     hooks.abs_read = mock_int25_read;
     hooks.abs_write = mock_int26_write;
     hooks.ctx = &g_mock_disk;
@@ -608,6 +609,7 @@ static void test_openlnk_sys_over_simulated_16550a_uart(void) {
     g_e2e_disk.ready = true;
     build_fat16_vbr(g_e2e_disk.sectors[0], SIM_DISK_SECTORS, 0x12345678UL, "OPENLNKDOS ");
 
+    memset(&disk_hooks, 0, sizeof(disk_hooks));
     disk_hooks.abs_read = mock_int25_read;
     disk_hooks.abs_write = mock_int26_write;
     disk_hooks.ctx = &g_e2e_disk;
@@ -924,6 +926,7 @@ static void test_openlnk_sys_rh_marshalling_over_16550a(void) {
     g_e2e_disk.ready = true;
     build_fat16_vbr(g_e2e_disk.sectors[0], SIM_DISK_SECTORS, 0x12345678UL, "OPENLNKDOS ");
 
+    memset(&disk_hooks, 0, sizeof(disk_hooks));
     disk_hooks.abs_read = mock_int25_read;
     disk_hooks.abs_write = mock_int26_write;
     disk_hooks.ctx = &g_e2e_disk;
@@ -1381,7 +1384,42 @@ static void test_dos_hal_io(void) {
     }
 }
 
+
+/* OPENSVR without drive arguments: all local drives, like INTERSVR */
+static uint8_t mock_drive_query(uint8_t drive, void *ctx) {
+    (void)ctx;
+    switch (drive) {
+        case 0U: return (uint8_t)(OLNK_DOS_DRIVE_VALID | OLNK_DOS_DRIVE_REMOVABLE);  /* A: floppy */
+        case 1U: return (uint8_t)(OLNK_DOS_DRIVE_VALID | OLNK_DOS_DRIVE_REMOVABLE |
+                                  OLNK_DOS_DRIVE_ALIAS);                             /* B: = A: */
+        case 2U: return (uint8_t)OLNK_DOS_DRIVE_VALID;                               /* C: disk */
+        case 3U: return (uint8_t)(OLNK_DOS_DRIVE_VALID | OLNK_DOS_DRIVE_REMOTE);     /* D: CD-ROM */
+        case 4U: return (uint8_t)(OLNK_DOS_DRIVE_VALID | OLNK_DOS_DRIVE_SUBST);      /* E: SUBST */
+        case 5U: return (uint8_t)OLNK_DOS_DRIVE_VALID;                               /* F: RAM disk */
+        default: return 0U;
+    }
+}
+
+static void test_dos_disk_add_all_local(void) {
+    static olnk_dos_disk_set_t set;
+    olnk_dos_disk_hooks_t hooks;
+
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.abs_read = mock_int25_read;
+    hooks.abs_write = mock_int26_write;
+    hooks.drive_query = mock_drive_query;
+    hooks.ctx = &g_mock_disk;
+    olnk_dos_disk_init(&set, false, &hooks);
+
+    CHECK(olnk_dos_disk_add_all_local(&set) == 3U, "all-local adds A:, C:, F:");
+    CHECK(set.enabled[0] && !set.enabled[1] && set.enabled[2], "A: and C: shared, alias B: skipped");
+    CHECK(!set.enabled[3] && !set.enabled[4], "remote D: and SUBST E: skipped");
+    CHECK(set.enabled[5] && (set.drive_count == 6U), "F: shared, drive_count covers it");
+    CHECK(!set.info[0].ready, "removable A: is not probed at start-up");
+}
+
 int main(void) {
+    test_dos_disk_add_all_local();
     test_uart_register_programming_and_fifo_detect();
     test_dos_disk_hal_int25_26();
     test_openlnk_sys_over_simulated_16550a_uart();

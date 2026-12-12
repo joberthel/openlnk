@@ -17,7 +17,7 @@ Compiled with Open Watcom v2 (`-ms -0 -za99 -wx -we -os -zm -s -zl` + WASM `-0`;
 | Binary | Format | Disk Size (CI Budget) | Conventional RAM (Stack) | `clibs.lib` | Purpose |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`OPENLNK.SYS`** | MS-DOS Block Device Driver (raw binary) | `16,038 B` / `15.7 KiB` (`<= 16.5 KiB`) | `13,792 B` (`/DRIVES:4`; `14.0 KB` / `13.67 KiB` in `MEM /C`, `13,936 B` max 8-drv; `896 B` private stack) | `0` | Mounts remote drives as native DOS letters (`D:`, `E:`, ...) via `CONFIG.SYS` |
-| **`OPENSVR.EXE`** | DOS MZ Executable | `16,824 B` / `16.4 KiB` (`<= 16.75 KiB`) | `31,440 B` / `30.7 KiB` (`3,072 B` stack) | `0` | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
+| **`OPENSVR.EXE`** | DOS MZ Executable | `17,216 B` / `16.8 KiB` (`<= 17.0 KiB`) | `31,440 B` / `30.7 KiB` (`3,072 B` stack) | `0` | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
 | **`OPENLNK.EXE`** | DOS MZ Executable | `11,596 B` / `11.3 KiB` (`<= 12.0 KiB`) | `23,472 B` / `22.9 KiB` (`3,072 B` stack) | `0` | Standalone one-shot client CLI (drive info, `/DIR`, `/GET`) without reboot |
 | **`FXB.COM`** | DOS `.COM` Binary | `<= 2,048 B` / `2.0 KiB` (zero `0x1A` bytes) | `8086/8088` `.COM` (`~10 KiB`) | `0` | `/RCOPY` Phase 2 bare-PC bootstrap receiver (`CTTY COM1` -> 38400 bps CRC-16) |
 
@@ -105,7 +105,7 @@ OPENSVR [drives...] [/COM1../COM4] [/BAUD:rate] [/RO] [/BURST] [/V]
 
 | Argument | Default | Description |
 | :--- | :---: | :--- |
-| `A:` `B:` `C:` ... | `C:` | One or more local DOS drive letters to expose (if omitted, exposes `C:`) |
+| `A:` `B:` `C:` ... | all local drives | Local DOS drive letters to expose. If omitted, `OPENSVR.EXE` shares every local drive like `INTERSVR`: it skips network/CD-ROM and `SUBST` drives and the inactive letter of a shared floppy (B: on a one-floppy PC), and probes floppy drives only on first access |
 | `/COM1`..`/COM4` | `/COM1` | Serial port selection |
 | `/BAUD:<rate>` | `115200` | Maximum negotiated baud rate (`1200`..`115200`) |
 | `/RO` | Read-Write | Write-protect all exposed drives (returns DOS error `0x8100` on writes) |
