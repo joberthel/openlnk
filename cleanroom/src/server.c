@@ -722,8 +722,7 @@ static void handle_write_sectors_data(
 
     srv->write_bytes_received += (uint32_t)len;
 
-    if ((srv->write_error_status == 0U) && (srv->storage.write_sectors != NULL) &&
-        (bps <= OLNK_SECTOR_SIZE)) {
+    if ((srv->write_error_status == 0U) && (srv->storage.write_sectors != NULL)) {
         /* Complete any partial spill sector from a prior unaligned fragment */
         if (srv->write_spill_len > 0U) {
             uint16_t need = (uint16_t)(bps - srv->write_spill_len);
@@ -782,8 +781,14 @@ static void handle_write_sectors_data(
             /* Save any trailing partial sector */
             if ((srv->write_error_status == 0U) && (offset < len)) {
                 uint16_t rem = (uint16_t)(len - offset);
-                memcpy(srv->write_spill, &buf[offset], (size_t)rem);
-                srv->write_spill_len = rem;
+                if (more_fragments && (rem <= (uint16_t)sizeof(srv->write_spill)) &&
+                    (bps <= (uint16_t)sizeof(srv->write_spill))) {
+                    memcpy(srv->write_spill, &buf[offset], (size_t)rem);
+                    srv->write_spill_len = rem;
+                } else {
+                    /* Sector larger than spill buffer straddles a fragment boundary */
+                    srv->write_error_status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
+                }
             }
         }
     }
@@ -810,7 +815,9 @@ static void handle_write_sectors_data(
                 olnk_label_trim_copy(resp.volume_label, sizeof(resp.volume_label), info.volume_label, 11U);
                 resp.volume_serial = info.volume_serial;
             }
-        } else if (srv->write_bytes_received != srv->write_bytes_expected) {
+        } else if ((srv->write_bytes_received != srv->write_bytes_expected) ||
+                   ((uint32_t)srv->write_sectors_written * (uint32_t)bps !=
+                    srv->write_bytes_expected)) {
             resp.status = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
             resp.sectors_transferred = srv->write_sectors_written;
         } else {

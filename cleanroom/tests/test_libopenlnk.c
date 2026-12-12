@@ -2095,6 +2095,120 @@ static void test_read_failure_after_first_chunk_is_not_success(void) {
     EXPECT_EQ_U32(ior.sectors_transferred, 32U);
 }
 
+typedef struct {
+    uint16_t bps;
+    uint16_t short_by; /* report this many fewer sectors than written, without error */
+    uint16_t calls;
+    uint32_t first_lba;
+    uint32_t total_sectors_seen;
+    uint8_t data[8192U * 3U];
+    uint32_t data_len;
+} bigsec_ctx_t;
+
+static uint8_t bigsec_drive_count(void *ud) {
+    (void)ud;
+    return 1U;
+}
+
+static uint16_t bigsec_get_drive_info(uint8_t unit, olnk_drive_info_t *info, void *ud) {
+    bigsec_ctx_t *c = (bigsec_ctx_t *)ud;
+    (void)unit;
+    memset(info, 0, sizeof(*info));
+    info->present = true;
+    info->ready = true;
+    info->total_sectors = 64UL;
+    info->bpb.bytes_per_sector = c->bps;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t bigsec_write_sectors(
+    uint8_t unit, uint32_t lba, uint16_t count, const uint8_t *buf, uint16_t *xfer, bool verify, void *ud
+) {
+    bigsec_ctx_t *c = (bigsec_ctx_t *)ud;
+    size_t n = (size_t)count * c->bps;
+    (void)unit;
+    (void)verify;
+    if (c->calls == 0U) {
+        c->first_lba = lba;
+    }
+    c->calls++;
+    if (c->data_len + n <= sizeof(c->data)) {
+        memcpy(&c->data[c->data_len], buf, n);
+    }
+    c->data_len += (uint32_t)n;
+    c->total_sectors_seen += count;
+    *xfer = (uint16_t)(count - ((c->short_by < count) ? c->short_by : 0U));
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static void bigsec_run(uint16_t bps, uint16_t short_by, uint16_t nsec) {
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static lb_bus_t bus;
+    static bigsec_ctx_t ctx;
+    static uint8_t tx[8192U * 3U];
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_storage_ops_t ops;
+    olnk_sector_io_resp_t ior;
+    olnk_status_t st;
+    size_t i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.bps = bps;
+    ctx.short_by = short_by;
+    memset(&ops, 0, sizeof(ops));
+    ops.drive_count = bigsec_drive_count;
+    ops.get_drive_info = bigsec_get_drive_info;
+    ops.write_sectors = bigsec_write_sectors;
+    ops.user_data = &ctx;
+    for (i = 0U; i < sizeof(tx); ++i) {
+        tx[i] = (uint8_t)((i * 7U + 1U) & 0xFFU);
+    }
+
+    memset(&bus, 0, sizeof(bus));
+    bus.srv = &srv;
+    bus.cli_baud = 9600UL;
+    bus.srv_baud = 9600UL;
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = lb_srv_write;
+    srv_tr.set_baud = lb_srv_set_baud;
+    srv_tr.user_data = &bus;
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = lb_cli_read;
+    cli_tr.write = lb_cli_write;
+    cli_tr.set_baud = lb_cli_set_baud;
+    cli_tr.user_data = &bus;
+    EXPECT_EQ_U32(olnk_server_init(&srv, srv_tr, ops), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_init(&cli, cli_tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_connect(&cli, 3U), OLNK_OK);
+
+    memset(&ior, 0, sizeof(ior));
+    st = olnk_client_write_sectors(&cli, 0U, 0xF8U, 5UL, nsec, bps, tx, false, &ior);
+    if (short_by == 0U) {
+        EXPECT_EQ_U32(st, OLNK_OK);
+        EXPECT_EQ_U32(ior.status, OLNK_DOS_STATUS_DONE);
+        EXPECT_EQ_U32(ior.sectors_transferred, nsec);
+        EXPECT_EQ_U32(ctx.first_lba, 5UL);
+        EXPECT_EQ_U32(ctx.data_len, (uint32_t)nsec * bps);
+        EXPECT_TRUE(memcmp(ctx.data, tx, (size_t)nsec * bps) == 0);
+    } else {
+        /* Never DONE when fewer sectors than requested were written */
+        EXPECT_TRUE((st != OLNK_OK) || ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U));
+        EXPECT_TRUE(ior.status != OLNK_DOS_STATUS_DONE);
+    }
+}
+
+static void test_write_with_large_sector_size(void) {
+    bigsec_run(1024U, 0U, 4U);
+    bigsec_run(1024U, 0U, 20U); /* multi-fragment */
+    bigsec_run(2048U, 0U, 3U);
+    bigsec_run(2048U, 0U, 10U); /* multi-fragment */
+    bigsec_run(4096U, 0U, 6U);
+    bigsec_run(512U, 1U, 4U); /* storage reports fewer sectors than requested */
+    bigsec_run(1024U, 1U, 4U);
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -2112,6 +2226,7 @@ int main(void) {
     test_rcopy_phase1_verifies_upload();
     test_lpt_printer_redirection();
     test_read_failure_after_first_chunk_is_not_success();
+    test_write_with_large_sector_size();
 
     if (g_failures == 0) {
         printf("All libopenlnk C99 MS-DOS 6.22 protocol tests PASSED.\n");
