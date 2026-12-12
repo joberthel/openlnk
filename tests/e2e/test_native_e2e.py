@@ -447,6 +447,17 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
                         continue
                     raise
 
+        def _type_echo(expected: bytes) -> None:
+            # COMMAND.COM on CTTY COM1 echoes each byte; opensvr must wait for
+            # the echo before typing the next one (real DOS drops it otherwise).
+            for i, want in enumerate(expected):
+                got = _read_exact(1)[0]
+                if got != want:
+                    raise AssertionError(f"Typed {expected!r}: byte {i} was {got:#04x}, expected {want:#04x}")
+                if rx_buf:
+                    raise AssertionError(f"opensvr typed ahead of the echo while sending {expected!r}")
+                _write_all(bytes([got]))
+
         try:
             wait_for_fifos(rcopy_pipe, svr)
             fd_in = os.open(f"{rcopy_pipe}.in", os.O_RDWR | os.O_NONBLOCK)
@@ -454,12 +465,12 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
 
             # Phase 1: COMMAND.COM bootstrap
             _read_until(b"\x03")
-            _write_all(b"C:\\>")
+            _write_all(b"^C\r\n\r\nC:\\>")
 
-            _read_until(b"echo Loading bootstrap > CON\r")
-            _write_all(b"\r\nLoading bootstrap\r\nC:\\>")
+            _type_echo(b"echo Loading bootstrap > CON\r")
+            _write_all(b"\r\n\r\nC:\\>")
 
-            _read_until(b"COPY COM1: FXB.COM\r")
+            _type_echo(b"COPY COM1: FXB.COM\r")
             _write_all(b"\r\n")
 
             copied = _read_until(b"\x1A")
@@ -467,9 +478,15 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
                 raise AssertionError(
                     f"FXB.COM stream mismatch: expected {len(fake_fxb_bytes)} B, got {len(copied) - 1} B"
                 )
-            _write_all(b"        1 file(s) copied.\r\nC:\\>")
+            _write_all(b"        1 file(s) copied\r\n\r\nC:\\>")
 
-            _read_until(b"fxb\r")
+            # opensvr reads the upload back to verify it before starting it
+            _type_echo(b"COPY /B FXB.COM COM1\r")
+            _write_all(b"\r\n" + copied[:-1] + b"        1 file(s) copied\r\n\r\nC:\\>")
+
+            _read_until(b"\x03")
+            _write_all(b"^C\r\n\r\nC:\\>")
+            _type_echo(b"fxb\r")
             _write_all(b"\r\n")
 
             # Phase 2: FXB.COM Burst-mode CRC-16/GENIBUS receiver
@@ -516,8 +533,10 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
                     raise AssertionError(f"Unexpected FXB opcode: 0x{op:02X}")
 
             # Phase 3: Restore console via CTTY CON
-            _write_all(b"C:\\>")
-            _read_until(b"ctty con\r")
+            _write_all(b"\r\nC:\\>")
+            _read_until(b"\x03")
+            _write_all(b"^C\r\n\r\nC:\\>")
+            _type_echo(b"ctty con\r")
             _write_all(b"\r\n")
         except BaseException as exc:
             peer_errors.append(exc)

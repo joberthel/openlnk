@@ -58,6 +58,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1127,7 +1128,15 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
     if (st != OLNK_OK) {
-        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 1 failed (status=%d)\n", (int)st);
+        if (st == OLNK_ERR_CHECKSUM_MISMATCH) {
+            fprintf(stderr, "[opensvr] ERROR: /RCOPY could not upload FXB.COM intact (read-back differed 3 times).\n"
+                            "[opensvr]        On the DOS PC, run MODE COM1:2400,N,8,1,P (the ,P matters) before CTTY COM1.\n");
+        } else if (st == OLNK_ERR_HAL_TIMEOUT) {
+            fprintf(stderr, "[opensvr] ERROR: /RCOPY got no answer from the DOS prompt at 2400 bps.\n"
+                            "[opensvr]        On the DOS PC, run MODE COM1:2400,N,8,1,P and CTTY COM1 first.\n");
+        } else {
+            fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 1 failed (status=%d)\n", (int)st);
+        }
         return 1;
     }
 
@@ -1222,6 +1231,10 @@ static int run_rcopy_over_transport(
 
     fprintf(stderr, "[opensvr] /RCOPY complete: %lu file(s) transferred.\n",
             (unsigned long)file_count);
+    if (verbose) {
+        fprintf(stderr, "[opensvr] /RCOPY frame pacing: %s\n",
+                sender.echo_pacing ? "echo (burst frames failed on this PC)" : "burst");
+    }
     return 0;
 }
 
@@ -1554,6 +1567,7 @@ typedef struct {
     int tx_fd;
     bool is_serial;
     uint32_t pace_us;
+    uint32_t baud;      /* current line speed, for the TX drain estimate */
 } posix_hal_t;
 
 static speed_t bps_to_termios_speed(uint32_t bps) {
@@ -1593,7 +1607,37 @@ static bool posix_serial_configure(int fd, uint32_t bps) {
     if ((cfsetispeed(&tio, spd) != 0) || (cfsetospeed(&tio, spd) != 0)) {
         return false;
     }
-    return tcsetattr(fd, TCSADRAIN, &tio) == 0;
+    /* TCSANOW: callers drain first (posix_wait_tx_empty); TCSADRAIN would
+     * wait on the same unreliable driver drain as tcdrain(). */
+    return tcsetattr(fd, TCSANOW, &tio) == 0;
+}
+
+static void posix_sleep_us(uint32_t us) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(us / 1000000UL);
+    tv.tv_usec = (suseconds_t)(us % 1000000UL);
+    (void)select(0, NULL, NULL, NULL, &tv);
+}
+
+/* Lets queued TX bytes leave at the old speed before the baud changes.
+ * tcdrain() is not used: with the macOS PL2303 driver it took 0.8-7 s after
+ * a long session, or never returned, with nothing queued (seen on hardware).
+ * That driver also reports TIOCOUTQ = 0 throughout, so in practice the fixed
+ * allowance below does the work; it is enough because the speed only changes
+ * after the peer has answered, i.e. once our last bytes are already out.
+ * Instead poll the queue length (bounded) and allow for the last bytes in the
+ * adapter and UART shift register. */
+static void posix_wait_tx_empty(const posix_hal_t *hal) {
+    uint64_t deadline = monotonic_ms() + 2000ULL;
+    uint32_t bps = (hal->baud != 0UL) ? hal->baud : 9600UL;
+    int queued = 0;
+
+    while ((ioctl(hal->tx_fd, TIOCOUTQ, &queued) == 0) && (queued > 0) &&
+           (monotonic_ms() < deadline)) {
+        posix_sleep_us(1000UL);
+    }
+    /* 2 bytes on the wire (10 bits each) plus USB transfer latency */
+    posix_sleep_us((uint32_t)((20UL * 1000000UL) / bps) + 2000UL);
 }
 
 static bool posix_hal_set_baud(uint32_t baudrate, void *ud) {
@@ -1601,8 +1645,12 @@ static bool posix_hal_set_baud(uint32_t baudrate, void *ud) {
     if (!hal->is_serial) {
         return true; /* Named pipes ignore physical UART baud */
     }
-    (void)tcdrain(hal->tx_fd);
-    return posix_serial_configure(hal->rx_fd, baudrate);
+    posix_wait_tx_empty(hal);
+    if (!posix_serial_configure(hal->rx_fd, baudrate)) {
+        return false;
+    }
+    hal->baud = baudrate;
+    return true;
 }
 
 static int posix_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
@@ -1748,6 +1796,7 @@ static bool posix_open_serial(const char *port_path, posix_hal_t *hal) {
     hal->rx_fd = fd;
     hal->tx_fd = fd;
     hal->is_serial = true;
+    hal->baud = 9600UL;
     fprintf(stderr, "[opensvr] Listening on serial port: %s (initial 9600 8N1)\n", port_path);
     return true;
 }
@@ -1782,6 +1831,7 @@ static int run_posix_server(
     hal.rx_fd = -1;
     hal.tx_fd = -1;
     hal.is_serial = false;
+    hal.baud = 0UL;
     hal.pace_us = pace_us;
 
     if (pipe_prefix != NULL) {
@@ -1880,6 +1930,7 @@ static int run_posix_rcopy(
     hal.rx_fd = -1;
     hal.tx_fd = -1;
     hal.is_serial = false;
+    hal.baud = 0UL;
     hal.pace_us = pace_us;
 
     if (pipe_prefix != NULL) {

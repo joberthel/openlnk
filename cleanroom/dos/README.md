@@ -176,11 +176,11 @@ FC /B C:\TEST64K.BIN C:\VERIFY.BIN
 
 ## 4. `FXB.COM` — `/RCOPY` Bare-PC Bootstrap Receiver
 
-Bootstraps a bare MS-DOS PC that has no OpenLNK binaries installed yet over a 3-wire null-modem cable using `opensvr --rcopy` (POSIX Linux/macOS):
+Bootstraps a bare MS-DOS PC that has no OpenLNK binaries installed yet over a 3-wire null-modem cable using `opensvr --rcopy` (Linux, macOS, Windows). Release builds of `opensvr` embed `FXB.COM` (CMake `-DOPENLNK_FXB_COM=<path>`), so the receiver argument is optional there; builds without it need `FXB.COM` as the first `--rcopy` argument, as shown below:
 
-1. On the bare MS-DOS PC, redirect console I/O to `COM1:` at 2400 bps:
+1. On the bare MS-DOS PC, redirect console I/O to `COM1:` at 2400 bps. The `,P` (retry on timeout) is required: without it, every BIOS receive timeout while `COPY COM1:` waits is stored as a status byte (e.g. `0x60`) in `FXB.COM`, which then hangs.
    ```bat
-   MODE COM1:2400,N,8,1
+   MODE COM1:2400,N,8,1,P
    CTTY COM1
    ```
 2. On the host, run `opensvr --rcopy`:
@@ -190,8 +190,12 @@ Bootstraps a bare MS-DOS PC that has no OpenLNK binaries installed yet over a 3-
      cleanroom/dos/build/OPENLNK.EXE \
      cleanroom/dos/build/OPENSVR.EXE
    ```
-3. **Phase 1 (`2400` bps):** `opensvr` drives the remote DOS prompt via `COPY COM1: FXB.COM` to upload `FXB.COM` (guaranteed zero `0x1A` Ctrl-Z bytes so `COPY` does not truncate early).
-4. **Phase 2 (`38400` bps):** `FXB.COM` switches `COM1:` to `38400` bps, receives each requested file with CRC-16/GENIBUS verification, deletes temporary `FXB.COM`, and restores `CTTY CON`.
+3. **Phase 1 (`2400` bps):** `opensvr` drives the remote DOS prompt via `COPY COM1: FXB.COM` to upload `FXB.COM`.
+   - The `CTTY` console has no receive buffer, so commands are typed one character at a time, each after DOS has echoed the previous one.
+   - `FXB.COM` itself is streamed with a short pause after each byte: `COPY` reads the device byte by byte through the BIOS, and a continuous 2400 bps stream loses ~40% of the bytes on a slow (NEC V30) PC.
+   - `opensvr` then reads the upload back with `COPY /B FXB.COM COM1` and compares it byte by byte. A damaged copy is deleted and sent again with twice the pause (8, 16, 32 ms), so a broken `FXB.COM` is never started. This only uses commands built into `COMMAND.COM` and does not depend on the language of DOS's messages.
+   - `FXB.COM` contains no `0x1A` (Ctrl-Z ends the copy) and no `0x0D` bytes (CR does not arrive intact in ASCII mode); `tools/ci/verify_dos_binaries.py` enforces both.
+4. **Phase 2 (`38400` bps):** `FXB.COM` switches `COM1:` to `38400` bps and receives each requested file with CRC-16/GENIBUS verification. `opensvr` starts with Burst frames and falls back to echo-paced frames for the rest of the transfer after the first failed frame (slow 8088/V30 PCs overrun on 38400 bps bursts). A frame whose bytes stop arriving for ~0.5 s is dropped by `FXB.COM`, so a lost byte cannot stall it. At the end, `FXB.COM` deletes itself, restores the user's `BREAK` setting, and `opensvr` restores `CTTY CON`.
 
 ---
 

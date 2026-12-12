@@ -153,6 +153,10 @@ typedef struct {
     uint32_t shell_timeout_ms;
     uint32_t frame_timeout_ms;
     uint8_t  max_retries;
+    /* Request byte-by-byte echo pacing (header bit 0x04) from FXB.COM. Starts
+     * false (Burst); the sender switches to true for good after the first
+     * failed frame, since slow PCs (e.g. 8088/V30) overrun on 38400 bps bursts. */
+    bool     echo_pacing;
     uint8_t  frame_buf[OLNK_FXB_FRAME_BUF_SIZE];
 } olnk_rcopy_sender_t;
 

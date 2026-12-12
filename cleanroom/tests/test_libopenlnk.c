@@ -1197,11 +1197,20 @@ typedef struct {
     size_t fxb_com_len;
     bool echo_msg_seen;
     bool ctty_con_seen;
+    uint32_t shell_overruns; /* bytes typed before the previous echo was read */
+    uint32_t damage_uploads; /* drop one byte from this many FXB.COM uploads */
+    bool upload_damaged;     /* current upload already lost its byte */
+    uint32_t uploads;
+    uint32_t readbacks;
+    uint32_t deletes;
 
     /* Phase 2 FXB.COM receiver state */
     uint8_t expected_seq;
     uint8_t cur_hdr;
     bool cur_short;
+    bool cur_echo;          /* header requested byte-by-byte echo (0x04) */
+    bool reject_burst;      /* behave like a slow PC: burst frames overrun */
+    uint32_t burst_rejects;
     uint16_t cur_len;
     uint8_t frame_buf[OLNK_FRAME_BUFFER_SIZE];
     size_t frame_pos;
@@ -1284,16 +1293,36 @@ static void sim_target_rx_byte(sim_rcopy_target_t *t, uint8_t b) {
     if (t->state == SIM_SHELL_IDLE) {
         if (b == (uint8_t)OLNK_FXB_CTRL_C) {
             t->cmd_len = 0U;
-            sim_push_str(t, "^C\r\nC:\\>");
-        } else if (b == (uint8_t)'\r') {
+            sim_push_str(t, "^C\r\n\r\nC:\\>");
+            return;
+        }
+        /* Like a real CTTY COM1 console (BIOS, no receive buffer): a byte
+         * arriving while DOS still has output pending is lost. */
+        if (t->to_host.count > 0U) {
+            t->shell_overruns += 1U;
+            return;
+        }
+        lb_ring_push(&t->to_host, &b, 1U); /* COMMAND.COM echo */
+        if (b == (uint8_t)'\r') {
             t->cmd_line[t->cmd_len] = '\0';
             if (strcmp(t->cmd_line, "echo Loading bootstrap > CON") == 0) {
                 t->echo_msg_seen = true;
                 sim_push_str(t, "\r\nC:\\>");
             } else if (strcmp(t->cmd_line, "COPY COM1: FXB.COM") == 0) {
                 t->fxb_com_len = 0U;
+                t->uploads += 1U;
+                t->upload_damaged = false;
                 t->state = SIM_SHELL_COPY_COM1;
                 sim_push_str(t, "\r\n");
+            } else if (strcmp(t->cmd_line, "COPY /B FXB.COM COM1") == 0) {
+                t->readbacks += 1U;
+                sim_push_str(t, "\r\n");
+                lb_ring_push(&t->to_host, t->fxb_com_rx, t->fxb_com_len);
+                sim_push_str(t, "        1 file(s) copied\r\n\r\nC:\\>");
+            } else if (strcmp(t->cmd_line, "DEL FXB.COM") == 0) {
+                t->deletes += 1U;
+                t->fxb_com_len = 0U;
+                sim_push_str(t, "\r\n\r\nC:\\>");
             } else if (strcmp(t->cmd_line, "fxb") == 0) {
                 t->expected_seq = 0U;
                 t->state = SIM_FXB_WAIT_HDR;
@@ -1312,6 +1341,13 @@ static void sim_target_rx_byte(sim_rcopy_target_t *t, uint8_t b) {
     }
 
     if (t->state == SIM_SHELL_COPY_COM1) {
+        /* Damaged upload model: byte 100 is lost (as on a too-fast stream) */
+        if ((t->damage_uploads > 0U) && !t->upload_damaged && (t->fxb_com_len == 100U) &&
+            (b != (uint8_t)OLNK_FXB_CTRL_Z)) {
+            t->damage_uploads -= 1U;
+            t->upload_damaged = true;
+            return;
+        }
         if (b == (uint8_t)OLNK_FXB_CTRL_Z) {
             t->state = SIM_SHELL_IDLE;
             sim_push_str(t, "        1 file(s) copied\r\nC:\\>");
@@ -1323,15 +1359,22 @@ static void sim_target_rx_byte(sim_rcopy_target_t *t, uint8_t b) {
 
     if (t->state == SIM_FXB_WAIT_HDR) {
         if ((b & OLNK_HDR_SEQ_MASK) == t->expected_seq) {
-            /* FXB.COM always replies in Burst Mode: ack_hdr = (~hdr) & 0xFB */
-            uint8_t ack = (uint8_t)((uint8_t)(~b) & 0xFBU);
+            /* ack_hdr = ((~hdr) & 0xFB) | (hdr & 0x04), as FXB.COM does */
+            uint8_t ack = (uint8_t)(((uint8_t)(~b) & 0xFBU) | (b & OLNK_HDR_ECHO_REQUEST));
             t->cur_hdr = b;
             t->cur_short = ((b & OLNK_HDR_SHORT_LEN) != 0U);
+            t->cur_echo = ((b & OLNK_HDR_ECHO_REQUEST) != 0U);
             t->frame_pos = 0U;
             lb_ring_push(&t->to_host, &ack, 1U);
             t->state = t->cur_short ? SIM_FXB_WAIT_LEN_SHORT : SIM_FXB_WAIT_LEN_LO;
         }
         return;
+    }
+
+    /* Echo-paced frames: echo every byte except the last (crc_lo) */
+    if (t->cur_echo && (t->state != SIM_FXB_WAIT_HDR) &&
+        !((t->state == SIM_FXB_WAIT_BODY) && ((t->frame_pos + 1U) >= t->frame_target))) {
+        lb_ring_push(&t->to_host, &b, 1U);
     }
 
     if (t->state == SIM_FXB_WAIT_LEN_SHORT) {
@@ -1365,6 +1408,12 @@ static void sim_target_rx_byte(sim_rcopy_target_t *t, uint8_t b) {
         }
         if (t->frame_pos >= t->frame_target) {
             t->state = SIM_FXB_WAIT_HDR;
+            /* Slow-PC model: a long burst frame overruns the UART and is
+             * dropped without a final ACK (FXB.COM's bad_frame path). */
+            if (t->reject_burst && !t->cur_echo && (t->cur_len > 16U)) {
+                t->burst_rejects += 1U;
+                return;
+            }
             sim_handle_fxb_frame(t);
         }
     }
@@ -1433,6 +1482,10 @@ static void test_rcopy_loopback_phase1_to_phase3(void) {
     /* Phase 1: CTTY COM1 + COPY COM1: FXB.COM + fxb */
     EXPECT_EQ_U32(olnk_rcopy_phase1_bootstrap(&sender, fxb_com, sizeof(fxb_com)), OLNK_OK);
     EXPECT_TRUE(target.echo_msg_seen);
+    EXPECT_EQ_U32(target.shell_overruns, 0U);
+    EXPECT_EQ_U32(target.uploads, 1U);
+    EXPECT_EQ_U32(target.readbacks, 1U);
+    EXPECT_EQ_U32(target.deletes, 0U);
     EXPECT_EQ_U32((uint32_t)target.fxb_com_len, (uint32_t)sizeof(fxb_com));
     EXPECT_TRUE(memcmp(target.fxb_com_rx, fxb_com, sizeof(fxb_com)) == 0);
 
@@ -1450,6 +1503,7 @@ static void test_rcopy_loopback_phase1_to_phase3(void) {
     /* Phase 3: 2400 bps console restoration */
     EXPECT_EQ_U32(olnk_rcopy_phase3_restore(&sender), OLNK_OK);
     EXPECT_TRUE(target.ctty_con_seen);
+    EXPECT_EQ_U32(target.shell_overruns, 0U);
 
     /* Verify exact file reconstruction and baud transitions */
     EXPECT_EQ_U32((uint32_t)target.file_count, 2U);
@@ -1475,6 +1529,93 @@ static void test_rcopy_loopback_phase1_to_phase3(void) {
     EXPECT_EQ_U32(target.baud_history[0], 2400UL);
     EXPECT_EQ_U32(target.baud_history[1], 38400UL);
     EXPECT_EQ_U32(target.baud_history[2], 2400UL);
+}
+
+/* Slow DOS PC (e.g. NEC V30 measured on real hardware): 38400 bps burst frames
+ * overrun FXB.COM. The sender must fall back to echo pacing and keep going. */
+static void test_rcopy_slow_pc_falls_back_to_echo(void) {
+    static sim_rcopy_target_t target;
+    static olnk_rcopy_sender_t sender;
+    static uint8_t fxb_com[300];
+    static uint8_t data[3000];
+    olnk_transport_t tr;
+    size_t i;
+
+    memset(&target, 0, sizeof(target));
+    target.active_file_idx = -1;
+    target.reject_burst = true;
+    for (i = 0U; i < sizeof(fxb_com); ++i) {
+        fxb_com[i] = (uint8_t)(((i * 13U) & 0xFFU) == 0x1AU ? 0x1BU : ((i * 13U) & 0xFFU));
+    }
+    for (i = 0U; i < sizeof(data); ++i) {
+        data[i] = (uint8_t)((i * 31U) & 0xFFU);
+    }
+
+    tr.read = sim_rcopy_read;
+    tr.write = sim_rcopy_write;
+    tr.set_baud = sim_rcopy_set_baud;
+    tr.user_data = &target;
+
+    EXPECT_EQ_U32(olnk_rcopy_sender_init(&sender, tr), OLNK_OK);
+    EXPECT_TRUE(!sender.echo_pacing);
+    EXPECT_EQ_U32(olnk_rcopy_phase1_bootstrap(&sender, fxb_com, sizeof(fxb_com)), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_phase2_begin(&sender), OLNK_OK);
+    EXPECT_TRUE(!sender.echo_pacing); /* short ping frames pass in burst mode */
+
+    EXPECT_EQ_U32(olnk_rcopy_send_file_mem(&sender, "SLOW.BIN", 0x20U, 0U, 0x21U,
+                                          data, sizeof(data)), OLNK_OK);
+    EXPECT_TRUE(sender.echo_pacing);
+    EXPECT_EQ_U32(target.burst_rejects, 1U); /* only the first burst frame is lost */
+    EXPECT_EQ_U32((uint32_t)target.file_count, 1U);
+    EXPECT_EQ_U32(target.files[0].received_size, (uint32_t)sizeof(data));
+    EXPECT_TRUE(target.files[0].closed);
+    EXPECT_TRUE(memcmp(target.files[0].data, data, sizeof(data)) == 0);
+
+    EXPECT_EQ_U32(olnk_rcopy_phase2_done(&sender), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_phase3_restore(&sender), OLNK_OK);
+    EXPECT_TRUE(target.ctty_con_seen);
+    EXPECT_EQ_U32(target.shell_overruns, 0U);
+}
+
+/* A damaged FXB.COM upload is caught by the read-back, deleted and re-sent;
+ * after three damaged uploads Phase 1 gives up instead of starting it. */
+static void test_rcopy_phase1_verifies_upload(void) {
+    static sim_rcopy_target_t target;
+    static olnk_rcopy_sender_t sender;
+    static uint8_t fxb_com[300];
+    olnk_transport_t tr;
+    size_t i;
+
+    for (i = 0U; i < sizeof(fxb_com); ++i) {
+        fxb_com[i] = (uint8_t)(((i * 13U) & 0xFFU) == 0x1AU ? 0x1BU : ((i * 13U) & 0xFFU));
+    }
+    tr.read = sim_rcopy_read;
+    tr.write = sim_rcopy_write;
+    tr.set_baud = sim_rcopy_set_baud;
+    tr.user_data = &target;
+
+    memset(&target, 0, sizeof(target));
+    target.active_file_idx = -1;
+    target.damage_uploads = 2U;
+    EXPECT_EQ_U32(olnk_rcopy_sender_init(&sender, tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_phase1_bootstrap(&sender, fxb_com, sizeof(fxb_com)), OLNK_OK);
+    EXPECT_EQ_U32(target.uploads, 3U);
+    EXPECT_EQ_U32(target.readbacks, 3U);
+    EXPECT_EQ_U32(target.deletes, 2U);
+    EXPECT_EQ_U32((uint32_t)target.fxb_com_len, (uint32_t)sizeof(fxb_com));
+    EXPECT_TRUE(memcmp(target.fxb_com_rx, fxb_com, sizeof(fxb_com)) == 0);
+    EXPECT_EQ_U32(target.state, SIM_FXB_WAIT_HDR); /* intact copy was started */
+    EXPECT_EQ_U32(target.shell_overruns, 0U);
+
+    memset(&target, 0, sizeof(target));
+    target.active_file_idx = -1;
+    target.damage_uploads = 3U;
+    EXPECT_EQ_U32(olnk_rcopy_sender_init(&sender, tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_phase1_bootstrap(&sender, fxb_com, sizeof(fxb_com)),
+                  OLNK_ERR_CHECKSUM_MISMATCH);
+    EXPECT_EQ_U32(target.uploads, 3U);
+    EXPECT_EQ_U32(target.deletes, 3U);
+    EXPECT_EQ_U32(target.state, SIM_SHELL_IDLE); /* damaged copy never started */
 }
 
 /* =========================================================================
@@ -1799,6 +1940,8 @@ int main(void) {
     test_serial_burst_wire_timeout_and_resync_recovery();
     test_fxb_codec_and_fixture_parity();
     test_rcopy_loopback_phase1_to_phase3();
+    test_rcopy_slow_pc_falls_back_to_echo();
+    test_rcopy_phase1_verifies_upload();
     test_lpt_printer_redirection();
 
     if (g_failures == 0) {

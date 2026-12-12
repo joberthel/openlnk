@@ -42,6 +42,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -349,6 +350,7 @@ typedef struct {
     int tx_fd;
     bool is_serial;
     uint32_t pace_us;
+    uint32_t baud;      /* current line speed, for the TX drain estimate */
 } cli_desktop_hal_t;
 
 static void cli_hal_init(cli_desktop_hal_t *hal, uint32_t pace_us) {
@@ -356,6 +358,7 @@ static void cli_hal_init(cli_desktop_hal_t *hal, uint32_t pace_us) {
     hal->tx_fd = -1;
     hal->is_serial = false;
     hal->pace_us = pace_us;
+    hal->baud = 0UL;
 }
 
 static speed_t bps_to_termios_speed(uint32_t bps) {
@@ -393,7 +396,37 @@ static bool posix_serial_configure(int fd, uint32_t bps) {
     if ((cfsetispeed(&tio, spd) != 0) || (cfsetospeed(&tio, spd) != 0)) {
         return false;
     }
-    return tcsetattr(fd, TCSADRAIN, &tio) == 0;
+    /* TCSANOW: callers drain first (cli_wait_tx_empty); TCSADRAIN would
+     * wait on the same unreliable driver drain as tcdrain(). */
+    return tcsetattr(fd, TCSANOW, &tio) == 0;
+}
+
+static void cli_sleep_us(uint32_t us) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(us / 1000000UL);
+    tv.tv_usec = (suseconds_t)(us % 1000000UL);
+    (void)select(0, NULL, NULL, NULL, &tv);
+}
+
+/* Lets queued TX bytes leave at the old speed before the baud changes.
+ * tcdrain() is not used: with the macOS PL2303 driver it took 0.8-7 s after
+ * a long session, or never returned, with nothing queued (seen on hardware).
+ * That driver also reports TIOCOUTQ = 0 throughout, so in practice the fixed
+ * allowance below does the work; it is enough because the speed only changes
+ * after the peer has answered, i.e. once our last bytes are already out.
+ * Instead poll the queue length (at most ~2 s) and allow for the last bytes
+ * in the adapter and UART shift register. */
+static void cli_wait_tx_empty(const cli_desktop_hal_t *hal) {
+    uint32_t bps = (hal->baud != 0UL) ? hal->baud : 9600UL;
+    int queued = 0;
+    unsigned int polls = 0U;
+
+    while ((polls < 2000U) && (ioctl(hal->tx_fd, TIOCOUTQ, &queued) == 0) && (queued > 0)) {
+        cli_sleep_us(1000UL);
+        polls += 1U;
+    }
+    /* 2 bytes on the wire (10 bits each) plus USB transfer latency */
+    cli_sleep_us((uint32_t)((20UL * 1000000UL) / bps) + 2000UL);
 }
 
 static bool cli_hal_set_baud(uint32_t baudrate, void *ud) {
@@ -401,8 +434,12 @@ static bool cli_hal_set_baud(uint32_t baudrate, void *ud) {
     if (!hal->is_serial) {
         return true;
     }
-    (void)tcdrain(hal->tx_fd);
-    return posix_serial_configure(hal->rx_fd, baudrate);
+    cli_wait_tx_empty(hal);
+    if (!posix_serial_configure(hal->rx_fd, baudrate)) {
+        return false;
+    }
+    hal->baud = baudrate;
+    return true;
 }
 
 static int cli_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
@@ -548,6 +585,7 @@ static bool cli_open_serial(const char *port_path, cli_desktop_hal_t *hal) {
     hal->rx_fd = fd;
     hal->tx_fd = fd;
     hal->is_serial = true;
+    hal->baud = 9600UL;
     return true;
 }
 

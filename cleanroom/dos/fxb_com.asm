@@ -7,9 +7,10 @@
 ; Strictly 8086/8088 compatible (assembled with Open Watcom WASM -0 -ms -wx -we
 ; and linked with WLINK format dos com).
 ;
-; CRITICAL: Uploaded during Phase 1 via `COPY COM1: FXB.COM`, which terminates
-; at the first ASCII 0x1A (Ctrl-Z) byte. Every opcode, ModR/M byte, immediate,
-; displacement, and data byte in the assembled FXB.COM MUST avoid 0x1A.
+; CRITICAL: Uploaded during Phase 1 via `COPY COM1: FXB.COM`, which reads COM1
+; in ASCII mode: it terminates at the first 0x1A (Ctrl-Z) byte, and a 0x0D (CR)
+; byte does not arrive intact. Every opcode, ModR/M byte, immediate,
+; displacement, and data byte in the assembled FXB.COM MUST avoid 0x1A and 0x0D.
 
         .8086
 
@@ -21,6 +22,7 @@ _TEXT   SEGMENT BYTE PUBLIC USE16 'CODE'
 RX_BUF_MAX      EQU 8384                ; 185 B header + 8192 B max chunk (+7 B pad)
 FXB_HDR_SIZE    EQU 183
 FXB_DATA_HDR    EQU 185
+RX_TIMEOUT_TICKS EQU 9                  ; ~0.5 s (18.2 Hz BIOS ticks) per byte
 
 FXB_OP_OPEN     EQU 01h
 FXB_OP_DATA     EQU 02h
@@ -31,11 +33,15 @@ FXB_OP_PING     EQU 05h
 start:
         cld
 
-        ; Install no-op INT 23h handler and disable DOS Ctrl-Break checking
+        ; Install no-op INT 23h handler (DOS restores INT 23h from the PSP on
+        ; exit) and disable DOS Ctrl-Break checking, saving the user's setting
         mov ax, 2523h
         mov dx, offset int23_handler
         int 21h
 
+        mov ax, 3300h
+        int 21h
+        mov byte ptr [saved_break], dl
         mov ax, 3301h
         xor dl, dl
         int 21h
@@ -79,68 +85,143 @@ frame_loop:
         or al, [echo_flag]
         call uart_tx_byte
 
-        ; Initialize CRC-16/CCITT-FALSE (0xFFFF)
-        mov bx, 0FFFFh
-
-        ; Read length (1-byte if bit 7 set, else 2-byte LE)
+        ; Read length (1-byte if bit 7 set, else 2-byte LE) into len_buf.
+        ; Only 1-2 bytes, so the generic polled routines are fast enough.
+        mov byte ptr [len_cnt], 1
         test dl, 80h
         jz read_long_len
 
         call uart_rx_byte
-        call crc16_update
-        cmp byte ptr [echo_flag], 0
-        je short_len_no_echo
-        call uart_tx_byte
-short_len_no_echo:
+        nop                             ; keeps the call displacement above free of 1Ah
+        mov byte ptr [len_buf], al
+        call rx_echo_if_needed
         xor ah, ah
         mov cx, ax
         jmp short check_len
 
 read_long_len:
         call uart_rx_byte
-        call crc16_update
-        cmp byte ptr [echo_flag], 0
-        je long_lo_no_echo
-        call uart_tx_byte
-long_lo_no_echo:
+        mov byte ptr [len_buf], al
+        call rx_echo_if_needed
         mov cl, al
 
         call uart_rx_byte
-        call crc16_update
-        cmp byte ptr [echo_flag], 0
-        je long_hi_no_echo
-        call uart_tx_byte
-long_hi_no_echo:
+        mov byte ptr [len_buf + 1], al
+        call rx_echo_if_needed
         mov ch, al
+        mov byte ptr [len_cnt], 2
 
 check_len:
-        jcxz bad_frame
+        jcxz len_bad                    ; jcxz/jcc are short jumps on 8086
         cmp cx, RX_BUF_MAX
-        ja bad_frame
+        jna len_ok
+len_bad:
+        jmp bad_frame
+len_ok:
 
-        ; Receive CX bytes of payload into rx_buf
+        ; Receive payload + 2-byte CRC into rx_buf with a tight polled loop.
+        ; The CRC is computed afterwards, so a byte costs only a few
+        ; instructions (a slow 8088/V30 overran 38400 bps bursts when the
+        ; CRC was updated per byte). AH collects LSR error bits on every poll.
+        mov byte ptr [cur_hdr], dl      ; DX is the LSR port below
+        push cx                         ; payload_len
+        add cx, 2
         mov di, offset rx_buf
-        push cx
-rx_payload_loop:
-        call uart_rx_byte
-        call crc16_update
+        mov si, [uart_base]             ; SI = RBR/THR, DX = LSR
+        mov dx, si
+        add dx, 5
+        push es                         ; ES = BIOS data area for the tick
+        mov bx, 0040h                   ; counter (rx stores use DS:DI)
+        mov es, bx
+        xor ah, ah
         cmp byte ptr [echo_flag], 0
-        je payload_no_echo
-        call uart_tx_byte
-payload_no_echo:
-        stosb
-        loop rx_payload_loop
-        pop cx                          ; CX = payload_len
+        jne rx_echo_byte
 
-        ; Receive 2-byte Big-Endian CRC (crc_hi echoed if echo_flag, crc_lo never echoed)
-        call uart_rx_byte
-        call crc16_update
-        cmp byte ptr [echo_flag], 0
-        je crc_hi_no_echo
-        call uart_tx_byte
-crc_hi_no_echo:
-        call uart_rx_byte
-        call crc16_update
+        ; Each byte must arrive within RX_TIMEOUT_TICKS of the previous one,
+        ; else the frame is dropped: a byte lost to an overrun must not make
+        ; FXB.COM wait forever and swallow the following frames as payload.
+rx_burst_byte:
+        mov bp, es:[006Ch]
+rx_burst_poll:
+        in al, dx
+        or ah, al
+        test al, 01h                    ; DR
+        jnz rx_burst_got
+        mov bx, es:[006Ch]
+        sub bx, bp
+        cmp bx, RX_TIMEOUT_TICKS
+        jb rx_burst_poll
+        jmp short rx_timeout
+rx_burst_got:
+        xchg dx, si
+        in al, dx
+        xchg dx, si
+        mov [di], al
+        inc di
+        loop rx_burst_byte
+        jmp short rx_end
+
+rx_echo_byte:
+        mov bp, es:[006Ch]
+rx_echo_poll:
+        in al, dx
+        or ah, al
+        test al, 01h                    ; DR
+        jnz rx_echo_got
+        mov bx, es:[006Ch]
+        sub bx, bp
+        cmp bx, RX_TIMEOUT_TICKS
+        jb rx_echo_poll
+        jmp short rx_timeout
+rx_echo_got:
+        xchg dx, si
+        in al, dx
+        xchg dx, si
+        mov [di], al
+        inc di
+        cmp cx, 1                       ; crc_lo is never echoed
+        je rx_echo_next
+        mov bl, al
+rx_echo_thre:
+        in al, dx
+        or ah, al
+        test al, 20h                    ; THRE
+        jz rx_echo_thre
+        mov al, bl
+        xchg dx, si
+        out dx, al
+        xchg dx, si
+rx_echo_next:
+        loop rx_echo_byte
+        jmp short rx_end
+
+rx_timeout:
+        pop es
+        pop cx
+        jmp bad_frame
+
+rx_end:
+        pop es
+
+rx_done:
+        mov dl, byte ptr [cur_hdr]
+        pop cx                          ; CX = payload_len
+        and ah, 0Eh                     ; OE | PE | FE seen during the frame
+        or byte ptr [line_err], ah
+
+        ; CRC-16/CCITT-FALSE over length bytes + payload + CRC; residue 0x1D0F
+        mov bx, 0FFFFh
+        mov si, offset len_buf
+        push cx
+        mov cl, byte ptr [len_cnt]
+        xor ch, ch
+        call crc16_block
+        pop cx
+        mov si, offset rx_buf
+        push cx
+        add cx, 2
+        call crc16_block
+        pop cx
 
         ; Verify zero UART line errors and CRC residue == 0x1D0F
         cmp byte ptr [line_err], 0
@@ -251,23 +332,6 @@ op_close:
         mov word ptr [file_handle], 0FFFFh
         jmp short send_final_ack
 
-; --- 0x04: FXB_DONE ---
-op_done:
-        mov al, dl
-        call uart_tx_byte
-
-        ; Delete FXB.COM from current directory
-        mov ah, 41h
-        mov dx, offset fxb_filename
-        int 21h
-
-        ; Wait for final_ack to clock out, then restore 2400 bps (divisor = 0x30)
-        mov ax, 0030h
-        call uart_set_baud
-
-        mov ax, 4C00h
-        int 21h
-
 file_error:
         call bios_print_cr
         mov si, offset rx_buf + 81
@@ -283,6 +347,28 @@ send_final_ack:
         and al, 03h
         mov [expected_seq], al
         jmp frame_loop
+
+; --- 0x04: FXB_DONE ---
+op_done:
+        mov al, dl
+        call uart_tx_byte
+
+        ; Delete FXB.COM from current directory
+        mov ah, 41h
+        mov dx, offset fxb_filename
+        int 21h
+
+        ; Wait for final_ack to clock out, then restore 2400 bps (divisor = 0x30)
+        mov ax, 0030h
+        call uart_set_baud
+
+        ; Restore the user's BREAK setting
+        mov ax, 3301h
+        mov dl, byte ptr [saved_break]
+        int 21h
+
+        mov ax, 4C00h
+        int 21h
 
 ; ============================================================================
 ; Subroutines
@@ -401,6 +487,24 @@ drain_check_tick:
         pop ax
         ret
 
+; Echo AL back if the frame requested echo pacing (AL preserved)
+rx_echo_if_needed:
+        cmp byte ptr [echo_flag], 0
+        je rx_echo_skip
+        call uart_tx_byte
+rx_echo_skip:
+        ret
+
+; CRC over CX bytes at DS:SI (BX = crc in/out; SI advanced, CX destroyed)
+crc16_block:
+        jcxz crc_block_done
+crc_block_loop:
+        lodsb
+        call crc16_update
+        loop crc_block_loop
+crc_block_done:
+        ret
+
 ; Update uncomplemented CRC-16/CCITT-FALSE (BX = crc, AL = byte)
 crc16_update:
         push ax
@@ -440,7 +544,8 @@ bpz_end:
 bios_print_cr:
         push ax
         push bx
-        mov ax, 0E0Dh
+        mov ax, 0E0Ch                   ; AL = 0Ch + 1 = CR, without a 0Dh byte
+        inc al
         xor bx, bx
         mov bl, 07h
         int 10h
@@ -469,7 +574,12 @@ expected_seq    db 0
 echo_flag       db 0
 line_err        db 0
 fxb_filename    db 'FXB.COM', 0
+len_cnt         db 0
+saved_break     db 0
+cur_hdr         db 0
+len_buf         db 0, 0
 
+align_pad       db 0                    ; shifts rx_buf so no rx_buf+N address contains 0Dh/1Ah
 rx_buf          label byte
 
 _TEXT   ENDS

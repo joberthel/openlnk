@@ -13,6 +13,23 @@
 
 #define FXB_SHELL_PULSE_RETRIES 16U
 #define FXB_PING_RETRIES        10U
+#define FXB_RESTORE_PULSE_RETRIES 5U
+#define FXB_QUIET_BEFORE_TYPING_MS 150UL
+/* Quiet time after `COPY COM1: FXB.COM` before streaming, so COMMAND.COM has
+ * parsed the command and COPY is reading COM1 (bytes sent earlier are lost). */
+#define FXB_COPY_SETTLE_MS      2000UL
+/* Pause after each FXB.COM byte during `COPY COM1:`. DOS reads the device one
+ * byte at a time through the BIOS with no receive buffer; a continuous 2400 bps
+ * stream loses ~40% of the bytes on a slow (V30) PC, 8 ms gaps were enough.
+ * Every upload is read back and compared, so the gap starts short and doubles
+ * only when an upload came back damaged. */
+#define FXB_COPY_GAP_FIRST_MS   8UL
+#define FXB_COPY_ATTEMPTS       3U      /* 8, 16, 32 ms */
+/* FXB.COM sends the final ACK only after its INT 21h create/write/close, which
+ * can take seconds on a floppy (motor spin-up), so wait longer than per byte. */
+#define FXB_FINAL_ACK_FACTOR    5UL
+/* DOS may have to spin up a floppy before it writes or reads FXB.COM */
+#define FXB_DISK_WAIT_MS        5000UL
 
 /* =========================================================================
  * Internal Transport & Formatting Helpers
@@ -100,15 +117,6 @@ static olnk_status_t fxb_write_all(
     return OLNK_OK;
 }
 
-static olnk_status_t fxb_write_cstr(
-    olnk_transport_t *tr,
-    const char *str,
-    uint32_t timeout_ms
-) {
-    size_t len = strlen(str);
-    return fxb_write_all(tr, (const uint8_t *)str, len, timeout_ms);
-}
-
 static olnk_status_t fxb_read_byte(
     olnk_transport_t *tr,
     uint8_t *out_byte,
@@ -159,6 +167,53 @@ static olnk_status_t fxb_wait_for_char(
     return OLNK_ERR_HAL_TIMEOUT;
 }
 
+/* Types a command into a CTTY COM1 console the way INTERSVR does: one byte,
+ * then wait for COMMAND.COM to echo it before sending the next. The console
+ * is read through the BIOS without a receive buffer, so a byte that arrives
+ * while DOS is still echoing the previous one is dropped (and a burst ends
+ * in "General failure reading device COM1"). */
+static olnk_status_t fxb_type_cstr(
+    olnk_transport_t *tr,
+    const char *str,
+    uint32_t timeout_ms
+) {
+    const char *p;
+    /* Start only once DOS has finished printing: a '>' we waited for may
+     * belong to an earlier prompt (e.g. the one printed when FXB.COM exits)
+     * while "^C" and a new prompt are still on their way (seen on hardware). */
+    fxb_drain(tr, FXB_QUIET_BEFORE_TYPING_MS);
+    for (p = str; *p != '\0'; ++p) {
+        uint8_t c = (uint8_t)*p;
+        olnk_status_t st = fxb_write_all(tr, &c, 1U, timeout_ms);
+        if (st != OLNK_OK) {
+            return st;
+        }
+        st = fxb_wait_for_char(tr, c, timeout_ms);
+        if (st != OLNK_OK) {
+            return st;
+        }
+    }
+    return OLNK_OK;
+}
+
+/* Sends Ctrl-C and waits for the fresh prompt, so the next command is not
+ * typed while COMMAND.COM is still printing "^C" and the prompt. */
+static olnk_status_t fxb_break_to_prompt(olnk_transport_t *tr, uint32_t timeout_ms) {
+    uint8_t ctrl_c = (uint8_t)OLNK_FXB_CTRL_C;
+    olnk_status_t st = fxb_write_all(tr, &ctrl_c, 1U, timeout_ms);
+    if (st != OLNK_OK) {
+        return st;
+    }
+    return fxb_wait_for_char(tr, (uint8_t)'>', timeout_ms);
+}
+
+/* Waits up to `ms` using the transport's read timeout (there is no sleep in
+ * olnk_transport_t). The peer is silent here, so this is a plain delay. */
+static void fxb_pause(olnk_transport_t *tr, uint32_t ms) {
+    uint8_t discard = 0U;
+    (void)fxb_read_byte(tr, &discard, ms);
+}
+
 static bool fxb_set_baud(olnk_transport_t *tr, uint32_t baudrate) {
     if (tr->set_baud == NULL) {
         return true;
@@ -172,7 +227,7 @@ static olnk_status_t fxb_send_frame_once(
     uint16_t payload_len
 ) {
     bool is_short = (payload_len <= 255U);
-    uint8_t hdr = olnk_hdr_make(is_short, false, false, sender->seq);
+    uint8_t hdr = olnk_hdr_make(is_short, false, sender->echo_pacing, sender->seq);
     size_t len_bytes = is_short ? 1U : 2U;
     size_t frame_len = 1U + len_bytes + (size_t)payload_len + 2U;
     uint8_t ack_hdr = 0U;
@@ -238,7 +293,7 @@ static olnk_status_t fxb_send_frame_once(
         }
     }
 
-    st = fxb_read_byte(&sender->transport, &final_ack, sender->frame_timeout_ms);
+    st = fxb_read_byte(&sender->transport, &final_ack, sender->frame_timeout_ms * FXB_FINAL_ACK_FACTOR);
     if (st != OLNK_OK) {
         return st;
     }
@@ -465,6 +520,7 @@ olnk_status_t olnk_rcopy_sender_init(
     sender->shell_timeout_ms = 1000UL;
     sender->frame_timeout_ms = 1000UL;
     sender->max_retries = 5U;
+    sender->echo_pacing = false;
     return OLNK_OK;
 }
 
@@ -488,9 +544,104 @@ olnk_status_t olnk_rcopy_send_fxb_frame(
         if (last_err == OLNK_ERR_HAL_IO) {
             return last_err;
         }
-        fxb_drain(&sender->transport, 50UL);
+        /* FXB.COM rejects a failed frame without acting on it, so retrying in
+         * echo-paced mode is safe; stay there for the rest of the transfer. */
+        sender->echo_pacing = true;
+        /* FXB.COM discards input until ~275 ms of silence after a bad frame */
+        fxb_drain(&sender->transport, 400UL);
     }
     return last_err;
+}
+
+/* Phase 1 step 3: `COPY COM1: FXB.COM`, then stream the bytes with `gap_ms`
+ * after each one and end with Ctrl-Z. Returns once the prompt is back. */
+static olnk_status_t fxb_upload_fxb(
+    olnk_rcopy_sender_t *sender,
+    const uint8_t *fxb_com,
+    size_t fxb_com_len,
+    uint32_t gap_ms
+) {
+    olnk_transport_t *tr = &sender->transport;
+    uint8_t ctrl_z = (uint8_t)OLNK_FXB_CTRL_Z;
+    uint32_t tx_ms;
+    olnk_status_t st;
+    size_t i;
+
+    st = fxb_type_cstr(tr, "COPY COM1: FXB.COM\r", sender->shell_timeout_ms);
+    if (st != OLNK_OK) {
+        return st;
+    }
+    /* Wait for the rest of the newline echo, then give COPY time to open COM1 */
+    (void)fxb_wait_for_char(tr, (uint8_t)'\n', sender->shell_timeout_ms);
+    fxb_drain(tr, FXB_COPY_SETTLE_MS);
+
+    for (i = 0U; i < fxb_com_len; ++i) {
+        st = fxb_write_all(tr, &fxb_com[i], 1U, sender->shell_timeout_ms);
+        if (st != OLNK_OK) {
+            return st;
+        }
+        fxb_pause(tr, gap_ms);
+    }
+    st = fxb_write_all(tr, &ctrl_z, 1U, sender->shell_timeout_ms);
+    if (st != OLNK_OK) {
+        return st;
+    }
+    /* write() may only queue bytes: also allow the UART time for them at
+     * 2400 bps (10 bits per byte) before expecting the prompt. */
+    tx_ms = (uint32_t)((((uint32_t)fxb_com_len + 1UL) * 10000UL) / OLNK_FXB_BAUD_SHELL);
+    return fxb_wait_for_char(tr, (uint8_t)'>', tx_ms + FXB_DISK_WAIT_MS);
+}
+
+/* Phase 1 step 4: `COPY /B FXB.COM COM1` makes DOS send the file back
+ * unchanged; compare it byte by byte. Only our own bytes are inspected, so
+ * this works whatever language or DOS version prints the messages around it.
+ * Returns OLNK_ERR_CHECKSUM_MISMATCH (prompt back) if the copy is damaged. */
+static olnk_status_t fxb_verify_fxb(
+    olnk_rcopy_sender_t *sender,
+    const uint8_t *fxb_com,
+    size_t fxb_com_len
+) {
+    olnk_transport_t *tr = &sender->transport;
+    bool match = true;
+    olnk_status_t st;
+    size_t i;
+
+    st = fxb_type_cstr(tr, "COPY /B FXB.COM COM1\r", sender->shell_timeout_ms);
+    if (st != OLNK_OK) {
+        return st;
+    }
+    st = fxb_wait_for_char(tr, (uint8_t)'\n', sender->shell_timeout_ms);
+    if (st != OLNK_OK) {
+        return st;
+    }
+    for (i = 0U; i < fxb_com_len; ++i) {
+        uint8_t ch = 0U;
+        /* The first byte waits for DOS to read the file from disk */
+        st = fxb_read_byte(tr, &ch, (i == 0U) ? FXB_DISK_WAIT_MS : sender->shell_timeout_ms);
+        if (st == OLNK_ERR_HAL_TIMEOUT) {
+            match = false; /* copy is shorter than the original */
+            break;
+        }
+        if (st != OLNK_OK) {
+            return st;
+        }
+        if (ch != fxb_com[i]) {
+            match = false;
+            break;
+        }
+    }
+    if (!match) {
+        /* Let the rest of the file and COPY's message run out */
+        fxb_drain(tr, sender->shell_timeout_ms);
+        return fxb_break_to_prompt(tr, sender->shell_timeout_ms) == OLNK_OK
+            ? OLNK_ERR_CHECKSUM_MISMATCH : OLNK_ERR_HAL_TIMEOUT;
+    }
+    /* Junk bytes (BIOS receive timeouts without MODE ...,P) can only arise
+     * while COPY waits for input, i.e. before our first byte, and then shift
+     * everything into a mismatch above. Ctrl-Z follows our last byte without
+     * a pause, so nothing extra can end up after it. COPY's message contains
+     * no '>', so the next '>' is the prompt. */
+    return fxb_wait_for_char(tr, (uint8_t)'>', sender->shell_timeout_ms * 2UL);
 }
 
 olnk_status_t olnk_rcopy_phase1_bootstrap(
@@ -500,9 +651,9 @@ olnk_status_t olnk_rcopy_phase1_bootstrap(
 ) {
     uint8_t attempt;
     uint8_t ctrl_c = (uint8_t)OLNK_FXB_CTRL_C;
-    uint8_t ctrl_z = (uint8_t)OLNK_FXB_CTRL_Z;
     olnk_status_t st = OLNK_ERR_HAL_TIMEOUT;
     bool got_prompt = false;
+    uint32_t gap_ms;
 
     if ((sender == NULL) || (fxb_com == NULL) || (fxb_com_len == 0U)) {
         return OLNK_ERR_INVALID_ARG;
@@ -533,7 +684,7 @@ olnk_status_t olnk_rcopy_phase1_bootstrap(
     }
 
     /* Step 2: echo Loading bootstrap > CON\r */
-    st = fxb_write_cstr(&sender->transport, "echo Loading bootstrap > CON\r", sender->shell_timeout_ms);
+    st = fxb_type_cstr(&sender->transport, "echo Loading bootstrap > CON\r", sender->shell_timeout_ms);
     if (st != OLNK_OK) {
         return st;
     }
@@ -542,34 +693,39 @@ olnk_status_t olnk_rcopy_phase1_bootstrap(
         return st;
     }
 
-    /* Step 3: COPY COM1: FXB.COM\r */
-    st = fxb_write_cstr(&sender->transport, "COPY COM1: FXB.COM\r", sender->shell_timeout_ms);
+    /* Steps 3-4: upload FXB.COM with COPY COM1:, read it back and compare.
+     * A damaged copy is deleted and sent again with twice the byte gap, so a
+     * broken FXB.COM is never started (it would hang the DOS PC). */
+    gap_ms = FXB_COPY_GAP_FIRST_MS;
+    for (attempt = 0U; attempt < FXB_COPY_ATTEMPTS; ++attempt) {
+        st = fxb_upload_fxb(sender, fxb_com, fxb_com_len, gap_ms);
+        if (st != OLNK_OK) {
+            return st;
+        }
+        st = fxb_verify_fxb(sender, fxb_com, fxb_com_len);
+        if (st != OLNK_ERR_CHECKSUM_MISMATCH) {
+            break;
+        }
+        st = fxb_type_cstr(&sender->transport, "DEL FXB.COM\r", sender->shell_timeout_ms);
+        if (st == OLNK_OK) {
+            st = fxb_wait_for_char(&sender->transport, (uint8_t)'>', sender->shell_timeout_ms);
+        }
+        if (st != OLNK_OK) {
+            return st;
+        }
+        st = OLNK_ERR_CHECKSUM_MISMATCH;
+        gap_ms *= 2UL;
+    }
     if (st != OLNK_OK) {
         return st;
     }
-    /* Wait for COMMAND.COM to echo the newline before streaming binary */
-    (void)fxb_wait_for_char(&sender->transport, (uint8_t)'\n', sender->shell_timeout_ms);
 
-    /* Step 4: Stream FXB.COM bytes + 0x1A Ctrl-Z EOF, wait for copy completion prompt */
-    st = fxb_write_all(&sender->transport, fxb_com, fxb_com_len, sender->shell_timeout_ms * 4UL);
+    /* Step 5: Send Ctrl-C, wait for the prompt, then type "fxb\r" to launch FXB.COM */
+    st = fxb_break_to_prompt(&sender->transport, sender->shell_timeout_ms);
     if (st != OLNK_OK) {
         return st;
     }
-    st = fxb_write_all(&sender->transport, &ctrl_z, 1U, sender->shell_timeout_ms);
-    if (st != OLNK_OK) {
-        return st;
-    }
-    st = fxb_wait_for_char(&sender->transport, (uint8_t)'>', sender->shell_timeout_ms * 2UL);
-    if (st != OLNK_OK) {
-        return st;
-    }
-
-    /* Step 5: Send Ctrl-C + "fxb\r" to launch FXB.COM */
-    st = fxb_write_all(&sender->transport, &ctrl_c, 1U, sender->shell_timeout_ms);
-    if (st != OLNK_OK) {
-        return st;
-    }
-    st = fxb_write_cstr(&sender->transport, "fxb\r", sender->shell_timeout_ms);
+    st = fxb_type_cstr(&sender->transport, "fxb\r", sender->shell_timeout_ms);
     if (st != OLNK_OK) {
         return st;
     }
@@ -769,8 +925,8 @@ olnk_status_t olnk_rcopy_phase2_done(olnk_rcopy_sender_t *sender) {
 }
 
 olnk_status_t olnk_rcopy_phase3_restore(olnk_rcopy_sender_t *sender) {
-    uint8_t ctrl_c = (uint8_t)OLNK_FXB_CTRL_C;
-    olnk_status_t st;
+    olnk_status_t st = OLNK_ERR_HAL_TIMEOUT;
+    uint8_t attempt;
 
     if (sender == NULL) {
         return OLNK_ERR_INVALID_ARG;
@@ -779,16 +935,20 @@ olnk_status_t olnk_rcopy_phase3_restore(olnk_rcopy_sender_t *sender) {
         return OLNK_ERR_HAL_IO;
     }
 
-    st = fxb_wait_for_char(&sender->transport, (uint8_t)'>', sender->shell_timeout_ms * 2UL);
+    /* The prompt COMMAND.COM prints when FXB.COM exits can arrive while the
+     * host is still switching baud and be lost, so drop whatever is there and
+     * ask for a fresh prompt with Ctrl-C pulses, as in Phase 1. */
+    fxb_drain(&sender->transport, 200UL);
+    for (attempt = 0U; attempt < FXB_RESTORE_PULSE_RETRIES; ++attempt) {
+        st = fxb_break_to_prompt(&sender->transport, sender->shell_timeout_ms);
+        if ((st == OLNK_OK) || (st == OLNK_ERR_HAL_IO)) {
+            break;
+        }
+    }
     if (st != OLNK_OK) {
         return st;
     }
-
-    st = fxb_write_all(&sender->transport, &ctrl_c, 1U, sender->shell_timeout_ms);
-    if (st != OLNK_OK) {
-        return st;
-    }
-    st = fxb_write_cstr(&sender->transport, "ctty con\r", sender->shell_timeout_ms);
+    st = fxb_type_cstr(&sender->transport, "ctty con\r", sender->shell_timeout_ms);
     if (st != OLNK_OK) {
         return st;
     }

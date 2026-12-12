@@ -129,14 +129,16 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
             raise AssertionError(
                 f"{fxb_path} ({fxb_sz} B) exceeds size budget ({FXB_COM_MAX_BYTES} B)"
             )
-        ctrl_z_offsets = [f"0x{idx:04X}" for idx, byte in enumerate(fxb_data) if byte == 0x1A]
-        if ctrl_z_offsets:
-            raise AssertionError(
-                f"{fxb_path} contains forbidden 0x1A (Ctrl-Z) byte(s) at offset(s): "
-                + ", ".join(ctrl_z_offsets[:8])
-            )
+        # COPY COM1: reads ASCII mode: 0x1A ends the copy, 0x0D does not arrive intact.
+        for bad, name in ((0x1A, "Ctrl-Z"), (0x0D, "CR")):
+            offsets = [f"0x{idx:04X}" for idx, byte in enumerate(fxb_data) if byte == bad]
+            if offsets:
+                raise AssertionError(
+                    f"{fxb_path} contains forbidden 0x{bad:02X} ({name}) byte(s) at offset(s): "
+                    + ", ".join(offsets[:8])
+                )
         summary.append(
-            f"Verified FXB.COM: {fxb_sz} B <= {FXB_COM_MAX_BYTES} B, zero 0x1A bytes"
+            f"Verified FXB.COM: {fxb_sz} B <= {FXB_COM_MAX_BYTES} B, zero 0x1A/0x0D bytes"
         )
 
     return summary
