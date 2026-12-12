@@ -229,17 +229,29 @@ static void srv_send_next_read_chunk(olnk_server_t *srv) {
     chunk_bytes = (uint16_t)(chunk_secs * bps);
 
     memset(srv->link.rx_buffer, 0, (size_t)chunk_bytes);
-    if (srv->storage.read_sectors != NULL) {
+    {
         uint16_t xfer = 0U;
-        (void)srv->storage.read_sectors(
-            srv->read_unit,
-            srv->read_next_lba,
-            chunk_secs,
-            srv->link.rx_buffer,
-            &xfer,
-            srv->storage.user_data
-        );
+        uint16_t st = (uint16_t)OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_READ_FAULT);
+        if (srv->storage.read_sectors != NULL) {
+            st = srv->storage.read_sectors(
+                srv->read_unit,
+                srv->read_next_lba,
+                chunk_secs,
+                srv->link.rx_buffer,
+                &xfer,
+                srv->storage.user_data
+            );
+        }
         srv->sectors_read_total += (uint32_t)xfer;
+        if (((st & OLNK_DOS_STATUS_ERROR) != 0U) || (xfer != chunk_secs)) {
+            /* Status DONE with the full count was already sent; the protocol
+             * cannot report an error now. Never deliver zero-filled sectors as
+             * valid data: abort the response by dropping the link. */
+            srv->read_sectors_remaining = 0U;
+            srv_emit_event(srv, "READ_ABORT", (uint32_t)st, (uint32_t)srv->read_next_lba);
+            olnk_server_drop_link(srv);
+            return;
+        }
     }
 
     srv->read_next_lba += (uint32_t)chunk_secs;

@@ -2010,6 +2010,91 @@ static void test_rcopy_retry_resends_identical_payload(void) {
     rcopy_retry_check(500U); /* long frame */
 }
 
+/* Storage wrapper: fails (READ_FAULT) from the Nth read_sectors call onward. */
+typedef struct {
+    olnk_mem_drive_t drv; /* must stay first: other mem-drive ops get user_data == ctx */
+    olnk_storage_ops_t inner;
+    uint16_t calls;
+    uint16_t fail_from;
+} fail_read_ctx_t;
+
+static uint16_t fail_read_sectors(
+    uint8_t unit, uint32_t lba, uint16_t count, uint8_t *buf, uint16_t *xfer, void *ud
+) {
+    fail_read_ctx_t *c = (fail_read_ctx_t *)ud;
+    c->calls++;
+    if (c->calls >= c->fail_from) {
+        if (xfer != NULL) {
+            *xfer = 0U;
+        }
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_READ_FAULT);
+    }
+    return c->inner.read_sectors(unit, lba, count, buf, xfer, c->inner.user_data);
+}
+
+static void test_read_failure_after_first_chunk_is_not_success(void) {
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static lb_bus_t bus;
+    static uint8_t disk[OLNK_SECTOR_SIZE * 48U];
+    static uint8_t rx_buf[OLNK_SECTOR_SIZE * 32U];
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_storage_ops_t ops;
+    fail_read_ctx_t fctx;
+    olnk_sector_io_resp_t ior;
+    olnk_status_t st;
+    size_t i;
+
+    memset(disk, 0, sizeof(disk));
+    olnk_fat_build_synthetic_vbr(disk, 48UL, 0xF8U, "FAILREAD", 0x11112222UL);
+    for (i = OLNK_SECTOR_SIZE; i < sizeof(disk); ++i) {
+        disk[i] = 0xA5U;
+    }
+    memset(&fctx, 0, sizeof(fctx));
+    olnk_mem_drive_init(&fctx.drv, disk, 48UL);
+    fctx.inner = olnk_mem_drive_ops(&fctx.drv);
+    fctx.fail_from = 2U;
+    ops = fctx.inner;
+    ops.read_sectors = fail_read_sectors;
+    ops.user_data = &fctx;
+
+    memset(&bus, 0, sizeof(bus));
+    bus.srv = &srv;
+    bus.cli_baud = 9600UL;
+    bus.srv_baud = 9600UL;
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = lb_srv_write;
+    srv_tr.set_baud = lb_srv_set_baud;
+    srv_tr.user_data = &bus;
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = lb_cli_read;
+    cli_tr.write = lb_cli_write;
+    cli_tr.set_baud = lb_cli_set_baud;
+    cli_tr.user_data = &bus;
+    EXPECT_EQ_U32(olnk_server_init(&srv, srv_tr, ops), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_init(&cli, cli_tr), OLNK_OK);
+    EXPECT_EQ_U32(olnk_client_connect(&cli, 3U), OLNK_OK);
+
+    memset(rx_buf, 0, sizeof(rx_buf));
+    memset(&ior, 0, sizeof(ior));
+    st = olnk_client_read_sectors(&cli, 0U, 0xF8U, 8UL, 32U, 512U, rx_buf, (uint32_t)sizeof(rx_buf), &ior);
+    EXPECT_TRUE(st != OLNK_OK);
+    EXPECT_TRUE(fctx.calls >= 2U);
+    EXPECT_EQ_U32(srv.read_sectors_remaining, 0U);
+    EXPECT_TRUE(!srv.read_prefetched_valid);
+    EXPECT_EQ_U32(srv.srv_state, OLNK_SRV_SYNC_WAIT_AA);
+    EXPECT_EQ_U32(srv.resp_phase, OLNK_RESP_NONE);
+
+    /* Server recovers: client can reconnect and read once storage is healthy */
+    fctx.fail_from = 0xFFFFU;
+    olnk_client_disconnect(&cli);
+    EXPECT_EQ_U32(olnk_client_connect(&cli, 3U), OLNK_OK);
+    st = olnk_client_read_sectors(&cli, 0U, 0xF8U, 8UL, 32U, 512U, rx_buf, (uint32_t)sizeof(rx_buf), &ior);
+    EXPECT_EQ_U32(st, OLNK_OK);
+    EXPECT_EQ_U32(ior.sectors_transferred, 32U);
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -2026,6 +2111,7 @@ int main(void) {
     test_rcopy_retry_resends_identical_payload();
     test_rcopy_phase1_verifies_upload();
     test_lpt_printer_redirection();
+    test_read_failure_after_first_chunk_is_not_success();
 
     if (g_failures == 0) {
         printf("All libopenlnk C99 MS-DOS 6.22 protocol tests PASSED.\n");
