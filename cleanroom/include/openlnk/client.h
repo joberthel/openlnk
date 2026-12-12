@@ -151,6 +151,24 @@ olnk_status_t olnk_client_write_sectors(
 );
 
 /**
+ * Like olnk_client_write_sectors(), but rejects (OLNK_ERR_BUFFER_OVERFLOW,
+ * nothing sent) a request that needs more than in_cap bytes from in_buf.
+ * olnk_client_write_sectors() itself performs no such check.
+ */
+olnk_status_t olnk_client_write_sectors_checked(
+    olnk_client_t *cli,
+    uint8_t unit,
+    uint8_t media_descriptor,
+    uint32_t start_lba,
+    uint16_t sector_count,
+    uint16_t bytes_per_sector,
+    const uint8_t *in_buf,
+    uint32_t in_cap,
+    bool verify,
+    olnk_sector_io_resp_t *out_resp
+);
+
+/**
  * Opcodes 0x16 (BLK_DEVICE_OPEN), 0x17/0x18 (BLK_DEVICE_CLOSE).
  */
 olnk_status_t olnk_client_blk_ctrl(

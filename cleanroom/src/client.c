@@ -466,6 +466,28 @@ olnk_status_t olnk_client_write_sectors(
     return OLNK_OK;
 }
 
+olnk_status_t olnk_client_write_sectors_checked(
+    olnk_client_t *cli,
+    uint8_t unit,
+    uint8_t media_descriptor,
+    uint32_t start_lba,
+    uint16_t sector_count,
+    uint16_t bytes_per_sector,
+    const uint8_t *in_buf,
+    uint32_t in_cap,
+    bool verify,
+    olnk_sector_io_resp_t *out_resp
+) {
+    uint16_t bps = (bytes_per_sector != 0U) ? bytes_per_sector : OLNK_SECTOR_SIZE;
+
+    if ((sector_count > 0U) && (((uint32_t)sector_count * (uint32_t)bps) > in_cap)) {
+        return OLNK_ERR_BUFFER_OVERFLOW;
+    }
+    return olnk_client_write_sectors(
+        cli, unit, media_descriptor, start_lba, sector_count, bytes_per_sector,
+        in_buf, verify, out_resp);
+}
+
 olnk_status_t olnk_client_blk_ctrl(
     olnk_client_t *cli,
     uint8_t opcode,

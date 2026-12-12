@@ -606,6 +606,10 @@ static void cli_close_hal(cli_desktop_hal_t *hal) {
  * Remote FAT12 / FAT16 Helpers (using olnk_client_read/write_sectors)
  * ========================================================================= */
 
+/* Largest sector size the FAT helpers handle (matches the server limit). */
+#define CLI_MAX_BPS 4096U
+#define CLI_MIN_BPS 128U
+
 typedef struct {
     uint8_t unit;
     olnk_dos_bpb_t bpb;
@@ -619,7 +623,7 @@ typedef struct {
     bool is_fat12;
 
     /* 2-sector FAT window cache (covers FAT12 entries spanning sector boundary) */
-    uint8_t fat_cache[OLNK_SECTOR_SIZE * 2U];
+    uint8_t fat_cache[CLI_MAX_BPS * 2U];
     uint32_t fat_cache_lba;
     uint16_t fat_cache_secs;
 } remote_fat_vol_t;
@@ -743,8 +747,31 @@ static bool remote_fat_mount(olnk_client_t *cli, uint8_t unit, remote_fat_vol_t 
         return false;
     }
 
+    {
+        uint16_t b = bresp.bpb.bytes_per_sector;
+        if ((b < CLI_MIN_BPS) || (b > CLI_MAX_BPS) || ((b & (uint16_t)(b - 1U)) != 0U)) {
+            fprintf(stderr,
+                    "[openlnk] ERROR: Unit %u (%c:) reports unsupported sector size %u "
+                    "(need a power of two in %u..%u)\n",
+                    (unsigned int)unit, (char)('A' + (char)unit), (unsigned int)b,
+                    (unsigned int)CLI_MIN_BPS, (unsigned int)CLI_MAX_BPS);
+            return false;
+        }
+        if ((bresp.bpb.sectors_per_cluster == 0U) || (bresp.bpb.num_fats == 0U) ||
+            (bresp.bpb.sectors_per_fat == 0U) || (bresp.bpb.reserved_sectors == 0U)) {
+            fprintf(stderr,
+                    "[openlnk] ERROR: Unit %u (%c:) reports an invalid BPB "
+                    "(sectors/cluster=%u fats=%u sectors/FAT=%u reserved=%u)\n",
+                    (unsigned int)unit, (char)('A' + (char)unit),
+                    (unsigned int)bresp.bpb.sectors_per_cluster,
+                    (unsigned int)bresp.bpb.num_fats,
+                    (unsigned int)bresp.bpb.sectors_per_fat,
+                    (unsigned int)bresp.bpb.reserved_sectors);
+            return false;
+        }
+    }
     vol->bpb = bresp.bpb;
-    vol->bps = (bresp.bpb.bytes_per_sector != 0U) ? bresp.bpb.bytes_per_sector : OLNK_SECTOR_SIZE;
+    vol->bps = bresp.bpb.bytes_per_sector;
     vol->total_sectors = (bresp.bpb.total_sectors_16 != 0U)
                              ? (uint32_t)bresp.bpb.total_sectors_16
                              : bresp.bpb.total_sectors_32;
@@ -841,7 +868,7 @@ static bool remote_fat_set_cluster(
     uint16_t cluster,
     uint16_t value
 ) {
-    uint8_t buf[OLNK_SECTOR_SIZE * 2U];
+    uint8_t buf[CLI_MAX_BPS * 2U];
     uint32_t fat_byte_off;
     uint32_t sec_off;
     uint32_t off_in_sec;
@@ -887,9 +914,9 @@ static bool remote_fat_set_cluster(
         uint32_t target_lba = vol->fat_start_lba +
                               ((uint32_t)fat_idx * (uint32_t)vol->bpb.sectors_per_fat) +
                               sec_off;
-        if ((olnk_client_write_sectors(
+        if ((olnk_client_write_sectors_checked(
                  cli, vol->unit, vol->bpb.media_descriptor,
-                 target_lba, need_secs, vol->bps, buf, false, &ior) != OLNK_OK) ||
+                 target_lba, need_secs, vol->bps, buf, (uint32_t)sizeof(buf), false, &ior) != OLNK_OK) ||
             ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
             return false;
         }
@@ -1022,7 +1049,7 @@ static bool scan_dir_entries(
     const uint8_t *match_83, /* NULL = list all entries */
     fat_dirent_t *out_match
 ) {
-    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    static uint8_t sec_buf[CLI_MAX_BPS];
     uint16_t cur_cluster = dir_cluster;
     uint32_t sec_idx = 0UL;
     uint32_t total_entries = 0UL;
@@ -1208,7 +1235,7 @@ static bool fat_zero_cluster(
     remote_fat_vol_t *vol,
     uint16_t cluster
 ) {
-    static uint8_t zero_sec[OLNK_SECTOR_SIZE];
+    static uint8_t zero_sec[CLI_MAX_BPS];
     uint32_t base_lba = vol->data_start_lba +
                         ((uint32_t)(cluster - 2U) * (uint32_t)vol->bpb.sectors_per_cluster);
     uint16_t s;
@@ -1216,9 +1243,9 @@ static bool fat_zero_cluster(
 
     memset(zero_sec, 0, sizeof(zero_sec));
     for (s = 0U; s < (uint16_t)vol->bpb.sectors_per_cluster; ++s) {
-        if ((olnk_client_write_sectors(
+        if ((olnk_client_write_sectors_checked(
                  cli, vol->unit, vol->bpb.media_descriptor,
-                 base_lba + (uint32_t)s, 1U, vol->bps, zero_sec, false, &ior) != OLNK_OK) ||
+                 base_lba + (uint32_t)s, 1U, vol->bps, zero_sec, (uint32_t)sizeof(zero_sec), false, &ior) != OLNK_OK) ||
             ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
             return false;
         }
@@ -1233,7 +1260,7 @@ static bool fat_find_free_dirent_slot(
     uint32_t *out_lba,
     uint16_t *out_off
 ) {
-    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    static uint8_t sec_buf[CLI_MAX_BPS];
     uint16_t cur_cluster = dir_cluster;
     uint16_t last_cluster = dir_cluster;
     uint32_t sec_idx = 0UL;
@@ -1306,7 +1333,7 @@ static bool fat_write_dirent(
     uint16_t off,
     const uint8_t ent32[32]
 ) {
-    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    static uint8_t sec_buf[CLI_MAX_BPS];
     olnk_sector_io_resp_t ior;
 
     if ((olnk_client_read_sectors(
@@ -1316,9 +1343,9 @@ static bool fat_write_dirent(
         return false;
     }
     memcpy(&sec_buf[off], ent32, 32U);
-    if ((olnk_client_write_sectors(
+    if ((olnk_client_write_sectors_checked(
              cli, vol->unit, vol->bpb.media_descriptor, lba, 1U, vol->bps,
-             sec_buf, false, &ior) != OLNK_OK) ||
+             sec_buf, (uint32_t)sizeof(sec_buf), false, &ior) != OLNK_OK) ||
         ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
         return false;
     }
@@ -1451,7 +1478,7 @@ static bool fat_is_dir_empty(
     uint16_t dir_cluster,
     bool *out_empty
 ) {
-    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    static uint8_t sec_buf[CLI_MAX_BPS];
     uint16_t cur_cluster = dir_cluster;
     uint32_t sec_idx = 0UL;
 
@@ -1892,9 +1919,9 @@ static bool fat_put_impl(
                 }
                 remaining -= to_read;
             }
-            if ((olnk_client_write_sectors(
+            if ((olnk_client_write_sectors_checked(
                      cli, vol.unit, vol.bpb.media_descriptor,
-                     lba, chunk, vol.bps, io_buf, false, &ior) != OLNK_OK) ||
+                     lba, chunk, vol.bps, io_buf, (uint32_t)sizeof(io_buf), false, &ior) != OLNK_OK) ||
                 ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
                 fprintf(stderr, "[openlnk] ERROR: Sector write failed at LBA %lu (0x%04X)\n",
                         (unsigned long)lba, (unsigned int)ior.status);
@@ -1995,7 +2022,7 @@ static int cmd_put(
 }
 
 static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
-    static uint8_t dir_sec[OLNK_SECTOR_SIZE];
+    static uint8_t dir_sec[CLI_MAX_BPS];
     remote_fat_vol_t vol;
     uint16_t parent_cluster = 0U;
     uint8_t pat83[11];
@@ -2056,9 +2083,9 @@ static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) 
 
     dir_lba = vol.data_start_lba +
               ((uint32_t)(dir_cluster - 2U) * (uint32_t)vol.bpb.sectors_per_cluster);
-    if ((olnk_client_write_sectors(
+    if ((olnk_client_write_sectors_checked(
              cli, vol.unit, vol.bpb.media_descriptor,
-             dir_lba, 1U, vol.bps, dir_sec, false, &ior) != OLNK_OK) ||
+             dir_lba, 1U, vol.bps, dir_sec, (uint32_t)sizeof(dir_sec), false, &ior) != OLNK_OK) ||
         ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
         (void)remote_fat_set_cluster(cli, &vol, dir_cluster, 0U);
         return 1;
@@ -2083,7 +2110,7 @@ static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) 
 }
 
 static int cmd_rm(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
-    static uint8_t sec_buf[OLNK_SECTOR_SIZE];
+    static uint8_t sec_buf[CLI_MAX_BPS];
     remote_fat_vol_t vol;
     uint16_t parent_cluster = 0U;
     uint8_t pat83[11];
@@ -2122,9 +2149,9 @@ static int cmd_rm(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
         return 1;
     }
     sec_buf[ent.entry_off] = 0xE5U;
-    if ((olnk_client_write_sectors(
+    if ((olnk_client_write_sectors_checked(
              cli, vol.unit, vol.bpb.media_descriptor,
-             ent.entry_lba, 1U, vol.bps, sec_buf, false, &ior) != OLNK_OK) ||
+             ent.entry_lba, 1U, vol.bps, sec_buf, (uint32_t)sizeof(sec_buf), false, &ior) != OLNK_OK) ||
         ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U)) {
         return 1;
     }
@@ -2242,9 +2269,9 @@ static int cmd_write_sector(
     }
     sec_cnt = (uint16_t)((nread + (size_t)vol.bps - 1U) / (size_t)vol.bps);
 
-    if (olnk_client_write_sectors(
+    if (olnk_client_write_sectors_checked(
             cli, unit, vol.bpb.media_descriptor, start_lba, sec_cnt, vol.bps,
-            io_buf, verify, &ior) != OLNK_OK) {
+            io_buf, (uint32_t)sizeof(io_buf), verify, &ior) != OLNK_OK) {
         fprintf(stderr, "[openlnk] ERROR: Transport error during WRITE_SECTORS\n");
         return 1;
     }
@@ -2268,6 +2295,183 @@ static uint32_t selftest_free_clusters(olnk_client_t *cli, remote_fat_vol_t *vol
         }
     }
     return n;
+}
+
+/* ---- Large-sector self-test backend: FAT12 volume with a configurable sector size ---- */
+#define ST_BIG_IMG_BYTES (2000U * 1024U)
+
+typedef struct {
+    uint8_t *img;
+    uint16_t bps;
+    uint32_t total;
+    olnk_dos_bpb_t bpb;
+} st_big_ctx_t;
+
+static uint8_t st_big_drive_count(void *ud) {
+    (void)ud;
+    return 1U;
+}
+
+static uint16_t st_big_get_info(uint8_t unit, olnk_drive_info_t *info, void *ud) {
+    const st_big_ctx_t *c = (const st_big_ctx_t *)ud;
+    (void)unit;
+    memset(info, 0, sizeof(*info));
+    info->present = true;
+    info->ready = true;
+    info->total_sectors = c->total;
+    info->bpb = c->bpb;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t st_big_build_bpb(uint8_t unit, uint8_t md, olnk_dos_bpb_t *out, void *ud) {
+    const st_big_ctx_t *c = (const st_big_ctx_t *)ud;
+    (void)unit;
+    (void)md;
+    *out = c->bpb;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t st_big_read(uint8_t unit, uint32_t lba, uint16_t n, uint8_t *out,
+                            uint16_t *xfer, void *ud) {
+    const st_big_ctx_t *c = (const st_big_ctx_t *)ud;
+    (void)unit;
+    if (((uint32_t)lba + n) > c->total) {
+        *xfer = 0U;
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_SECTOR_NOT_FOUND);
+    }
+    memcpy(out, &c->img[(size_t)lba * c->bps], (size_t)n * c->bps);
+    *xfer = n;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static uint16_t st_big_write(uint8_t unit, uint32_t lba, uint16_t n, const uint8_t *in,
+                             uint16_t *xfer, bool verify, void *ud) {
+    st_big_ctx_t *c = (st_big_ctx_t *)ud;
+    (void)unit;
+    (void)verify;
+    if (((uint32_t)lba + n) > c->total) {
+        *xfer = 0U;
+        return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_SECTOR_NOT_FOUND);
+    }
+    memcpy(&c->img[(size_t)lba * c->bps], in, (size_t)n * c->bps);
+    *xfer = n;
+    return OLNK_DOS_STATUS_DONE;
+}
+
+/* Serves a FAT12 image (1 sector/cluster, 64 root entries) with `bps` bytes/sector and, if
+ * bps is a supported size, runs ls / put / get / mkdir / rm over it. A BPB that reports an
+ * unsupported bps must be refused by remote_fat_mount. Returns 0 on success. */
+static int selftest_sector_size(uint16_t bps, bool supported, uint32_t file_size) {
+    static uint8_t img[ST_BIG_IMG_BYTES];
+    static uint8_t tx[ST_BIG_IMG_BYTES];
+    static uint8_t rx[ST_BIG_IMG_BYTES];
+    static olnk_server_t srv;
+    static olnk_client_t cli;
+    static cli_loopback_t lb;
+    st_big_ctx_t ctx;
+    olnk_storage_ops_t ops;
+    olnk_transport_t srv_tr;
+    olnk_transport_t cli_tr;
+    olnk_session_sync_resp_t sresp;
+    olnk_map_config_resp_t mresp;
+    remote_fat_vol_t vol;
+    fat_dirent_t ent;
+    uint32_t rx_size = 0UL;
+    uint32_t spf;
+    uint32_t i;
+    uint16_t geo = (bps >= 128U) ? bps : 128U;
+
+    memset(img, 0, sizeof(img));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.img = img;
+    ctx.bps = geo;
+    ctx.total = ST_BIG_IMG_BYTES / (uint32_t)geo;
+    if (ctx.total > 4000UL) {
+        ctx.total = 4000UL; /* stay FAT12 (< 4085 clusters) */
+    }
+    spf = ((ctx.total * 3UL) / 2UL + 3UL + geo - 1UL) / geo;
+    ctx.bpb.bytes_per_sector = bps;
+    ctx.bpb.sectors_per_cluster = 1U;
+    ctx.bpb.reserved_sectors = 1U;
+    ctx.bpb.num_fats = 2U;
+    ctx.bpb.root_entries = 64U;
+    ctx.bpb.total_sectors_16 = (uint16_t)ctx.total;
+    ctx.bpb.media_descriptor = 0xF8U;
+    ctx.bpb.sectors_per_fat = (uint16_t)spf;
+    ctx.bpb.sectors_per_track = 17U;
+    ctx.bpb.num_heads = 4U;
+    if (supported) {
+        for (i = 0U; i < 2U; ++i) {
+            uint8_t *f = &img[(size_t)(1UL + i * spf) * geo];
+            f[0] = 0xF8U;
+            f[1] = 0xFFU;
+            f[2] = 0xFFU;
+        }
+    }
+
+    memset(&ops, 0, sizeof(ops));
+    ops.drive_count = st_big_drive_count;
+    ops.get_drive_info = st_big_get_info;
+    ops.build_bpb = st_big_build_bpb;
+    ops.read_sectors = st_big_read;
+    ops.write_sectors = st_big_write;
+    ops.user_data = &ctx;
+
+    memset(&lb, 0, sizeof(lb));
+    lb.srv = &srv;
+    lb.cli_baud = 9600UL;
+    lb.srv_baud = 9600UL;
+    memset(&srv_tr, 0, sizeof(srv_tr));
+    srv_tr.write = cli_st_srv_write;
+    srv_tr.set_baud = cli_st_srv_set_baud;
+    srv_tr.user_data = &lb;
+    memset(&cli_tr, 0, sizeof(cli_tr));
+    cli_tr.read = cli_st_cli_read;
+    cli_tr.write = cli_st_cli_write;
+    cli_tr.set_baud = cli_st_cli_set_baud;
+    cli_tr.user_data = &lb;
+    if ((olnk_server_init(&srv, srv_tr, ops) != OLNK_OK) ||
+        (olnk_client_init(&cli, cli_tr) != OLNK_OK) ||
+        (olnk_client_connect(&cli, 2U) != OLNK_OK) ||
+        (olnk_client_session_sync(&cli, false, &sresp) != OLNK_OK) ||
+        (olnk_client_map_config(&cli, 8U, 3U, &mresp) != OLNK_OK)) {
+        fprintf(stderr, "openlnk self-test FAIL: bps %u setup\n", (unsigned int)bps);
+        return 30;
+    }
+
+    if (!supported) {
+        if (remote_fat_mount(&cli, 0U, &vol)) {
+            fprintf(stderr, "openlnk self-test FAIL: bps %u mounted\n", (unsigned int)bps);
+            return 31;
+        }
+        return 0;
+    }
+
+    for (i = 0U; i < file_size; ++i) {
+        tx[i] = (uint8_t)((i * 31U + (i >> 8U) * 7U + 5U) & 0xFFU);
+    }
+    if ((cmd_mkdir(&cli, 0U, "SUBDIR") != 0) ||
+        !fat_put_bytes(&cli, 0U, tx, file_size, "SUBDIR/BIG.BIN") ||
+        !fat_put_bytes(&cli, 0U, tx, 100UL, "SMALL.BIN") ||
+        (cmd_ls(&cli, 0U, "SUBDIR") != 0) ||
+        (cmd_ls(&cli, 0U, "") != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: bps %u mkdir/put/ls\n", (unsigned int)bps);
+        return 32;
+    }
+    memset(rx, 0, file_size);
+    if (!fat_get_bytes(&cli, 0U, "SUBDIR/BIG.BIN", rx, (uint32_t)sizeof(rx), &rx_size) ||
+        (rx_size != file_size) || (memcmp(tx, rx, file_size) != 0)) {
+        fprintf(stderr, "openlnk self-test FAIL: bps %u get byte-exact\n", (unsigned int)bps);
+        return 33;
+    }
+    if ((cmd_rm(&cli, 0U, "SUBDIR/BIG.BIN") != 0) || (cmd_rm(&cli, 0U, "SUBDIR") != 0) ||
+        (cmd_rm(&cli, 0U, "SMALL.BIN") != 0) || !remote_fat_mount(&cli, 0U, &vol) ||
+        resolve_fat_path(&cli, &vol, "SUBDIR", &ent) ||
+        (selftest_free_clusters(&cli, &vol) != (vol.max_cluster - 1UL))) {
+        fprintf(stderr, "openlnk self-test FAIL: bps %u rm\n", (unsigned int)bps);
+        return 34;
+    }
+    return 0;
 }
 
 static int run_self_test(void) {
@@ -2363,7 +2567,9 @@ static int run_self_test(void) {
     for (i = 0U; i < sizeof(wr_20k); ++i) {
         wr_20k[i] = (uint8_t)((i * 53U + 17U) & 0xFFU);
     }
-    if ((olnk_client_write_sectors(&cli, 0U, 0xF8U, 10UL, 40U, 512U, wr_20k, true, &ior) != OLNK_OK) ||
+    if ((olnk_client_write_sectors_checked(
+             &cli, 0U, 0xF8U, 10UL, 40U, 512U, wr_20k, (uint32_t)sizeof(wr_20k), true,
+             &ior) != OLNK_OK) ||
         ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
         (ior.sectors_transferred != 40U)) {
         fprintf(stderr, "openlnk self-test FAIL: 20 KiB write_verify\n");
@@ -2543,6 +2749,41 @@ static int run_self_test(void) {
                         (unsigned int)k);
                 return 20;
             }
+        }
+    }
+
+    /* write capacity check: a request larger than the buffer is refused before sending */
+    {
+        uint32_t wr_before = cli.sectors_written_total;
+        uint32_t rpc_before = cli.rpc_count;
+        if ((olnk_client_write_sectors_checked(&cli, 0U, 0xF8U, 10UL, 2U, 512U, wr_20k, 512UL,
+                                               false, &ior) != OLNK_ERR_BUFFER_OVERFLOW) ||
+            (cli.sectors_written_total != wr_before) || (cli.rpc_count != rpc_before)) {
+            fprintf(stderr, "openlnk self-test FAIL: write capacity check\n");
+            return 21;
+        }
+    }
+
+    /* Sector sizes other than 512: full round-trip (FAT12 entries straddle sectors at 1024) */
+    {
+        int rc = selftest_sector_size(1024U, true, 700000UL);
+        if (rc == 0) {
+            rc = selftest_sector_size(4096U, true, 300000UL);
+        }
+        if (rc == 0) {
+            rc = selftest_sector_size(128U, true, 5000UL);
+        }
+        if (rc == 0) {
+            rc = selftest_sector_size(1000U, false, 0UL); /* not a power of two */
+        }
+        if (rc == 0) {
+            rc = selftest_sector_size(8192U, false, 0UL);
+        }
+        if (rc == 0) {
+            rc = selftest_sector_size(64U, false, 0UL);
+        }
+        if (rc != 0) {
+            return rc;
         }
     }
 
