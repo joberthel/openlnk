@@ -832,6 +832,302 @@ static void test_oversize_files(void) {
 }
 #endif
 
+#ifndef _WIN32
+/* ---- In-place host file updates and sector-exact reads ---- */
+
+static size_t slurp_host_file(const char *dir, const char *name, uint8_t *out, size_t cap) {
+    char path[1024];
+    FILE *fp;
+    size_t n;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return (size_t)-1;
+    }
+    n = fread(out, 1U, cap, fp);
+    fclose(fp);
+    return n;
+}
+
+typedef struct {
+    uint32_t fat1, fat2, root, data, spc;
+} geom_t;
+
+static geom_t get_geom(vfat_dir_drive_t *drv) {
+    olnk_drive_info_t info;
+    geom_t g;
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+    g.fat1 = info.bpb.reserved_sectors;
+    g.fat2 = g.fat1 + info.bpb.sectors_per_fat;
+    g.root = g.fat2 + info.bpb.sectors_per_fat;
+    g.data = g.root + (((uint32_t)info.bpb.root_entries * 32U) / 512U);
+    g.spc = info.bpb.sectors_per_cluster;
+    return g;
+}
+
+/* Set FAT entry (both copies) of one cluster. */
+static void dos_set_fat(vfat_dir_drive_t *drv, const geom_t *g, uint16_t cluster, uint16_t val) {
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint32_t lba = g->fat1 + ((uint32_t)cluster * 2U) / 512U;
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, lba, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    put_le16(&sec[((uint32_t)cluster * 2U) % 512U], val);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, lba, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, lba - g->fat1 + g->fat2, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+}
+
+/* Set the size of root entry 1 (entry 0 is the volume label). */
+static void dos_set_size(vfat_dir_drive_t *drv, const geom_t *g, uint32_t size) {
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g->root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    put_le16(&sec[32U + 28U], (uint16_t)(size & 0xFFFFU));
+    put_le16(&sec[32U + 30U], (uint16_t)(size >> 16));
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, g->root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+}
+
+/* Fill one whole cluster with byte v. */
+static void dos_fill_cluster(vfat_dir_drive_t *drv, const geom_t *g, uint16_t cluster, uint8_t v) {
+    uint8_t buf[512];
+    uint32_t i;
+    uint16_t xfer = 0U;
+    memset(buf, v, sizeof(buf));
+    for (i = 0U; i < g->spc; ++i) {
+        EXPECT_EQ_U32(vfat_dir_write_sectors(drv, g->data + ((uint32_t)cluster - 2U) * g->spc + i, 1U, buf,
+                                             &xfer, false), OLNK_DOS_STATUS_DONE);
+    }
+}
+
+static void expect_unchanged(vfat_dir_drive_t *drv) {
+    olnk_drive_info_t info;
+    uint8_t status = 0U;
+    sleep_ms(200U);
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_media_check(drv, 0xF8U, &status, &info), OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(status, OLNK_MEDIA_UNCHANGED);
+}
+
+static void test_inplace_update(void) {
+    char base[512];
+    uint8_t exp[40000];
+    uint8_t got[40000];
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint16_t c0;
+    uint32_t cb;
+    size_t i;
+    geom_t g;
+    vfat_dir_drive_t *drv;
+    char path[1024];
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    for (i = 0U; i < 10000U; ++i) {
+        exp[i] = (uint8_t)('a' + (i % 23U));
+    }
+    snprintf(path, sizeof(path), "%s/DATA.BIN", base);
+    {
+        FILE *fp = fopen(path, "wb");
+        EXPECT_TRUE(fp != NULL);
+        if (fp != NULL) {
+            fwrite(exp, 1U, 10000U, fp);
+            fclose(fp);
+        }
+    }
+    drv = vfat_dir_open(base, false, "INPLACE");
+    EXPECT_TRUE(drv != NULL);
+    if (drv == NULL) {
+        return;
+    }
+    g = get_geom(drv);
+    cb = g.spc * 512U;
+    EXPECT_EQ_U32(cb, 4096U);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    c0 = (uint16_t)(sec[32U + 26U] | (sec[32U + 27U] << 8));
+
+    /* Reads are sector exact, also when the cluster is not the first one of a request. */
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.data + ((uint32_t)c0 - 2U) * g.spc + 9U, 1U, sec, &xfer),
+                  OLNK_DOS_STATUS_DONE);
+    EXPECT_TRUE(memcmp(sec, &exp[4096U + 512U], 512U) == 0);
+
+    /* 1. DOS rewrites the middle cluster only. */
+    memset(sec, 'M', sizeof(sec));
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, g.data + ((uint32_t)(c0 + 1U) - 2U) * g.spc + 2U, 1U, sec, &xfer,
+                                         false), OLNK_DOS_STATUS_DONE);
+    memset(&exp[4096U + 1024U], 'M', 512U);
+    EXPECT_EQ_U32(slurp_host_file(base, "DATA.BIN", got, sizeof(got)), 10000U);
+    EXPECT_TRUE(memcmp(got, exp, 10000U) == 0);
+    expect_unchanged(drv);
+
+    /* 2. Shrink to 5000 bytes. */
+    dos_set_size(drv, &g, 5000UL);
+    EXPECT_EQ_U32(slurp_host_file(base, "DATA.BIN", got, sizeof(got)), 5000U);
+    EXPECT_TRUE(memcmp(got, exp, 5000U) == 0);
+
+    /* 3. Grow to 14000 bytes: chain c0 -> c0+1 -> 200 -> 201, data of 200/201 written first. */
+    dos_fill_cluster(drv, &g, 200U, 'X');
+    dos_fill_cluster(drv, &g, 201U, 'Y');
+    dos_set_fat(drv, &g, 201U, 0xFFFFU);
+    dos_set_fat(drv, &g, 200U, 201U);
+    dos_set_fat(drv, &g, (uint16_t)(c0 + 1U), 200U);
+    dos_set_size(drv, &g, 14000UL);
+    /* bytes 5000..8191 are the rest of cluster c0+1 (unchanged host data, never lost by the shrink) */
+    memset(&exp[8192], 'X', 4096U);
+    memset(&exp[12288], 'Y', 14000U - 12288U);
+    EXPECT_EQ_U32(slurp_host_file(base, "DATA.BIN", got, sizeof(got)), 14000U);
+    EXPECT_TRUE(memcmp(got, exp, 14000U) == 0);
+
+    /* 4. Rewrite the last cluster only, then truncate to zero. */
+    dos_fill_cluster(drv, &g, 201U, 'Z');
+    memset(&exp[12288], 'Z', 14000U - 12288U);
+    EXPECT_EQ_U32(slurp_host_file(base, "DATA.BIN", got, sizeof(got)), 14000U);
+    EXPECT_TRUE(memcmp(got, exp, 14000U) == 0);
+    dos_set_size(drv, &g, 0UL);
+    EXPECT_EQ_U32(slurp_host_file(base, "DATA.BIN", got, sizeof(got)), 0U);
+    expect_unchanged(drv);
+
+    /* 5. A symlink swapped in at the host path is never written through. */
+    {
+        char victim[1024];
+        FILE *fp;
+        uint8_t v[16];
+        snprintf(victim, sizeof(victim), "%s/VICTIM.TXT", base);
+        fp = fopen(victim, "wb");
+        if (fp != NULL) {
+            fputs("SAFE", fp);
+            fclose(fp);
+        }
+        remove_host_file(base, "DATA.BIN");
+        EXPECT_TRUE(symlink(victim, path) == 0);
+        dos_fill_cluster(drv, &g, 201U, 'W');
+        dos_set_size(drv, &g, 14000UL);
+        EXPECT_EQ_U32(slurp_host_file(base, "VICTIM.TXT", v, sizeof(v)), 4U);
+        EXPECT_TRUE(memcmp(v, "SAFE", 4U) == 0);
+        remove_host_file(base, "VICTIM.TXT");
+    }
+    vfat_dir_close(drv);
+    remove_host_file(base, "DATA.BIN");
+    remove_temp_dir(base);
+}
+
+/* Host rewrites a tracked file between two syncs: the next DOS write must merge with the host
+ * file as it is now (full rewrite), not patch only the changed cluster into the host's version. */
+static void test_host_edit_between_syncs(void) {
+    char base[512];
+    uint8_t buf[12288];
+    uint8_t got[12288];
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint16_t c0;
+    geom_t g;
+    vfat_dir_drive_t *drv;
+    char path[1024];
+    FILE *fp;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/EDIT.BIN", base);
+    memset(buf, 'O', sizeof(buf));
+    fp = fopen(path, "wb");
+    if (fp != NULL) {
+        fwrite(buf, 1U, sizeof(buf), fp);
+        fclose(fp);
+    }
+    drv = vfat_dir_open(base, false, "EDIT");
+    EXPECT_TRUE(drv != NULL);
+    if (drv == NULL) {
+        return;
+    }
+    g = get_geom(drv);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    c0 = (uint16_t)(sec[32U + 26U] | (sec[32U + 27U] << 8));
+
+    dos_fill_cluster(drv, &g, (uint16_t)(c0 + 1U), 'D');
+    sleep_ms(30U);
+    memset(buf, 'H', sizeof(buf));
+    fp = fopen(path, "wb");
+    if (fp != NULL) {
+        fwrite(buf, 1U, sizeof(buf), fp);
+        fclose(fp);
+    }
+    dos_fill_cluster(drv, &g, c0, 'E');
+
+    memset(buf, 'E', 4096U);
+    memset(&buf[4096], 'D', 4096U);
+    memset(&buf[8192], 'H', 4096U);
+    EXPECT_EQ_U32(slurp_host_file(base, "EDIT.BIN", got, sizeof(got)), 12288U);
+    EXPECT_TRUE(memcmp(got, buf, 12288U) == 0);
+
+    vfat_dir_close(drv);
+    remove_host_file(base, "EDIT.BIN");
+    remove_temp_dir(base);
+}
+
+/* Host replaces a backing file: after the rebuild no stale data is read. */
+static void test_host_replace_not_stale(void) {
+    char base[512];
+    char path[1024];
+    char tmp[1024];
+    uint8_t sec[512];
+    uint8_t buf[8192];
+    uint16_t xfer = 0U;
+    uint16_t c0;
+    geom_t g;
+    vfat_dir_drive_t *drv;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    memset(buf, 'O', sizeof(buf));
+    snprintf(path, sizeof(path), "%s/REPL.BIN", base);
+    snprintf(tmp, sizeof(tmp), "%s/NEW.TMP", base);
+    {
+        FILE *fp = fopen(path, "wb");
+        if (fp != NULL) {
+            fwrite(buf, 1U, sizeof(buf), fp);
+            fclose(fp);
+        }
+    }
+    drv = vfat_dir_open(base, false, "REPL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv == NULL) {
+        return;
+    }
+    g = get_geom(drv);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    c0 = (uint16_t)(sec[32U + 26U] | (sec[32U + 27U] << 8));
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.data + ((uint32_t)c0 - 2U) * g.spc, 1U, sec, &xfer),
+                  OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(sec[0], 'O');
+
+    memset(buf, 'N', sizeof(buf));
+    {
+        FILE *fp = fopen(tmp, "wb");
+        if (fp != NULL) {
+            fwrite(buf, 1U, 8000U, fp);
+            fclose(fp);
+        }
+    }
+    EXPECT_TRUE(rename(tmp, path) == 0);
+    expect_media_changed(drv);
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    c0 = (uint16_t)(sec[32U + 26U] | (sec[32U + 27U] << 8));
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, g.data + ((uint32_t)c0 - 2U) * g.spc, 1U, sec, &xfer),
+                  OLNK_DOS_STATUS_DONE);
+    EXPECT_EQ_U32(sec[0], 'N');
+    EXPECT_EQ_U32(sec[511], 'N');
+    vfat_dir_close(drv);
+    remove_host_file(base, "REPL.BIN");
+    remove_temp_dir(base);
+}
+#endif
+
 int main(void) {
     char dir_path[512];
     vfat_dir_drive_t *drv = NULL;
@@ -895,6 +1191,9 @@ int main(void) {
     test_oversize_files();
     test_dos_name_mapping();
     test_rename_keeps_source();
+    test_inplace_update();
+    test_host_replace_not_stale();
+    test_host_edit_between_syncs();
 #endif
 
     remove_host_file(dir_path, "ADDED.TXT");

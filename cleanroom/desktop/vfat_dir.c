@@ -30,6 +30,7 @@
 #endif
 #include <windows.h>
 #include <direct.h>
+#include <io.h>
 #include <sys/stat.h>
 #else /* POSIX (macOS / Linux) */
 #include <dirent.h>
@@ -74,6 +75,16 @@ typedef struct {
     uint64_t dirty_gen;      /* Monotonic write sequence number */
 } vfat_dirty_cluster_t;
 
+/* Identity of a host file as we last saw/wrote it: detects edits behind our back. */
+typedef struct {
+    bool valid;
+    uint64_t size;
+    int64_t mtime_s;
+    int64_t mtime_ns;
+    uint64_t ino;
+    uint64_t dev;
+} vfat_file_id_t;
+
 typedef struct {
     char dos_path[VFAT_MAX_PATH];   /* Uppercase DOS-relative path, e.g. "SUB/FILE.TXT" */
     char host_path[VFAT_MAX_PATH];  /* Real host path under root_path */
@@ -81,6 +92,7 @@ typedef struct {
     uint16_t first_cluster;
     uint32_t file_size;
     uint64_t synced_gen;            /* Max dirty_gen at last host write */
+    vfat_file_id_t host_id;         /* Host file as of the last sync (regular files only) */
     bool seen_in_walk;
 } vfat_tracked_node_t;
 
@@ -122,18 +134,28 @@ struct vfat_dir_drive {
     vfat_dirty_cluster_t *dirty;
     size_t dirty_count;
     size_t dirty_cap;
+    uint16_t *sync_owner;       /* cluster -> first cluster of the file it was last synced to */
+    uint32_t *sync_pos1;        /* cluster -> 1 + its index in that file's chain (0 = never synced) */
+    uint32_t *dirty_idx;        /* cluster -> 1 + index into dirty[] (0 = clean), num_clusters + 2 entries */
     uint64_t write_gen;
+
+    /* Backing file opened for reads; only kept open within one request. */
+    FILE *rd_fp;
+    uint32_t rd_index;
 
     /* Tracked Host <-> DOS Mapping for Read-Write Reconciliation */
     vfat_tracked_node_t *tracked;
     size_t tracked_count;
     size_t tracked_cap;
+    uint32_t *tracked_hash;     /* open addressing: 1 + index into tracked[], rebuilt lazily */
+    size_t tracked_hash_cap;    /* power of two, or 0 when invalid */
 
     /* Live Host Change Detection */
     uint64_t host_fingerprint;
     uint64_t last_scan_ms;
     bool media_changed_pending;
     bool has_in_flight_writes;
+    bool fp_dirty;              /* Sync changed the host since host_fingerprint was taken */
     bool sync_collision;        /* DOS entry skipped this sync: host path occupied/unusable */
 };
 
@@ -326,6 +348,50 @@ static bool vfat_fseek64(FILE *fp, uint64_t offset) {
 #else
     return fseeko(fp, (off_t)offset, SEEK_SET) == 0;
 #endif
+}
+
+#if !defined(_WIN32)
+static void vfat_id_from_stat(const struct stat *st, vfat_file_id_t *id) {
+    id->valid = true;
+    id->size = (uint64_t)st->st_size;
+    id->ino = (uint64_t)st->st_ino;
+    id->dev = (uint64_t)st->st_dev;
+    id->mtime_s = (int64_t)st->st_mtime;
+#if defined(__APPLE__)
+    id->mtime_ns = (int64_t)st->st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 200809L)
+    id->mtime_ns = (int64_t)st->st_mtim.tv_nsec;
+#else
+    id->mtime_ns = 0;
+#endif
+}
+#endif
+
+static void vfat_file_id_from_path(const char *path, vfat_file_id_t *id) {
+    memset(id, 0, sizeof(*id));
+#if defined(_WIN32)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+            id->valid = true;
+            id->size = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+            id->mtime_s = (int64_t)fad.ftLastWriteTime.dwHighDateTime;
+            id->mtime_ns = (int64_t)fad.ftLastWriteTime.dwLowDateTime;
+        }
+    }
+#else
+    {
+        struct stat st;
+        if ((lstat(path, &st) == 0) && S_ISREG(st.st_mode)) {
+            vfat_id_from_stat(&st, id);
+        }
+    }
+#endif
+}
+
+static bool vfat_file_id_equal(const vfat_file_id_t *a, const vfat_file_id_t *b) {
+    return a->valid && b->valid && (a->size == b->size) && (a->mtime_s == b->mtime_s) &&
+           (a->mtime_ns == b->mtime_ns) && (a->ino == b->ino) && (a->dev == b->dev);
 }
 
 static void vfat_copy_str(char *dst, size_t dst_cap, const char *src) {
@@ -870,8 +936,17 @@ static uint64_t compute_host_fingerprint(const char *root_path, uint64_t *out_by
  * Virtual FAT16 Builder & Tracked Node Management
  * ========================================================================= */
 
+static void vfat_rd_close(vfat_dir_drive_t *drv) {
+    if (drv->rd_fp != NULL) {
+        fclose(drv->rd_fp);
+        drv->rd_fp = NULL;
+    }
+    drv->rd_index = 0xFFFFFFFFUL;
+}
+
 static void vfat_clear_image_state(vfat_dir_drive_t *drv) {
     size_t i;
+    vfat_rd_close(drv);
     if (drv->backing != NULL) {
         for (i = 0U; i < (size_t)drv->num_clusters + 2U; ++i) {
             if (drv->backing[i].dir_owner != 0U) {
@@ -900,7 +975,16 @@ static void vfat_clear_image_state(vfat_dir_drive_t *drv) {
         drv->dirty_count = 0U;
         drv->dirty_cap = 0U;
     }
+    free(drv->dirty_idx);
+    drv->dirty_idx = NULL;
+    free(drv->sync_owner);
+    drv->sync_owner = NULL;
+    free(drv->sync_pos1);
+    drv->sync_pos1 = NULL;
 
+    free(drv->tracked_hash);
+    drv->tracked_hash = NULL;
+    drv->tracked_hash_cap = 0U;
     free(drv->tracked);
     drv->tracked = NULL;
     drv->tracked_count = 0U;
@@ -934,6 +1018,8 @@ static void vfat_rollback_alloc(vfat_dir_drive_t *drv, uint16_t first) {
     uint16_t c;
     for (c = first; c < drv->next_alloc_cluster; ++c) {
         vfat_fat16_set(drv, c, 0U);
+        drv->sync_owner[c] = 0U;
+        drv->sync_pos1[c] = 0U;
         memset(&drv->backing[c], 0, sizeof(drv->backing[c]));
     }
     drv->next_alloc_cluster = first;
@@ -960,6 +1046,34 @@ static uint32_t vfat_add_backing_file(vfat_dir_drive_t *drv, const char *path, u
     return (uint32_t)(drv->backing_file_count++);
 }
 
+static size_t vfat_path_hash(const char *s) {
+    return (size_t)fnv1a_update(14695981039346656037ULL, s, strlen(s));
+}
+
+/* Insert tracked[idx] into the hash (capacity is always larger than the node count). */
+static void vfat_tracked_hash_insert(vfat_dir_drive_t *drv, size_t idx) {
+    size_t mask = drv->tracked_hash_cap - 1U;
+    size_t h = vfat_path_hash(drv->tracked[idx].dos_path) & mask;
+    while (drv->tracked_hash[h] != 0U) {
+        h = (h + 1U) & mask;
+    }
+    drv->tracked_hash[h] = (uint32_t)(idx + 1U);
+}
+
+static void vfat_tracked_hash_rebuild(vfat_dir_drive_t *drv) {
+    size_t cap = 64U;
+    size_t i;
+    while (cap < (drv->tracked_count * 2U) + 2U) {
+        cap *= 2U;
+    }
+    free(drv->tracked_hash);
+    drv->tracked_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    drv->tracked_hash_cap = (drv->tracked_hash != NULL) ? cap : 0U;
+    for (i = 0U; (drv->tracked_hash != NULL) && (i < drv->tracked_count); ++i) {
+        vfat_tracked_hash_insert(drv, i);
+    }
+}
+
 static vfat_tracked_node_t *vfat_add_tracked(
     vfat_dir_drive_t *drv,
     const char *dos_path,
@@ -982,6 +1096,9 @@ static vfat_tracked_node_t *vfat_add_tracked(
         drv->tracked_cap = new_cap;
     }
     node = &drv->tracked[drv->tracked_count++];
+    if (drv->tracked_count * 2U >= drv->tracked_hash_cap) {
+        drv->tracked_hash_cap = 0U; /* too full: lazily rebuilt (larger) on next lookup */
+    }
     memset(node, 0, sizeof(*node));
     vfat_copy_str(node->dos_path, sizeof(node->dos_path), dos_path);
     vfat_copy_str(node->host_path, sizeof(node->host_path), host_path);
@@ -990,15 +1107,35 @@ static vfat_tracked_node_t *vfat_add_tracked(
     node->file_size = file_size;
     node->synced_gen = synced_gen;
     node->seen_in_walk = true;
+    if (!is_dir) {
+        vfat_file_id_from_path(host_path, &node->host_id);
+    }
+    if (drv->tracked_hash_cap != 0U) {
+        vfat_tracked_hash_insert(drv, drv->tracked_count - 1U);
+    }
     return node;
 }
 
 static vfat_tracked_node_t *vfat_find_tracked(vfat_dir_drive_t *drv, const char *dos_path) {
-    size_t i;
-    for (i = 0U; i < drv->tracked_count; ++i) {
-        if (strcmp(drv->tracked[i].dos_path, dos_path) == 0) {
-            return &drv->tracked[i];
+    size_t mask;
+    size_t h;
+    if (drv->tracked_count == 0U) {
+        return NULL;
+    }
+    if (drv->tracked_hash_cap == 0U) {
+        vfat_tracked_hash_rebuild(drv);
+        if (drv->tracked_hash_cap == 0U) {
+            return NULL;
         }
+    }
+    mask = drv->tracked_hash_cap - 1U;
+    h = vfat_path_hash(dos_path) & mask;
+    while (drv->tracked_hash[h] != 0U) {
+        vfat_tracked_node_t *n = &drv->tracked[drv->tracked_hash[h] - 1U];
+        if (strcmp(n->dos_path, dos_path) == 0) {
+            return n;
+        }
+        h = (h + 1U) & mask;
     }
     return NULL;
 }
@@ -1164,6 +1301,8 @@ static uint16_t vfat_populate_dir(
                     drv->backing[c].kind = (uint8_t)VFAT_BACKING_FILE;
                     drv->backing[c].file_index = fidx;
                     drv->backing[c].file_offset = ci * drv->cluster_bytes;
+                    drv->sync_owner[c] = start_cluster; /* in place in its host file */
+                    drv->sync_pos1[c] = ci + 1UL;
                     prev_c = c;
                 }
             }
@@ -1229,7 +1368,11 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
     drv->fat1 = (uint8_t *)calloc(1U, fat_bytes);
     drv->fat2 = (uint8_t *)calloc(1U, fat_bytes);
     drv->backing = (vfat_cluster_backing_t *)calloc((size_t)num_clusters + 2U, sizeof(vfat_cluster_backing_t));
-    if ((drv->fat1 == NULL) || (drv->fat2 == NULL) || (drv->backing == NULL)) {
+    drv->dirty_idx = (uint32_t *)calloc((size_t)num_clusters + 2U, sizeof(uint32_t));
+    drv->sync_owner = (uint16_t *)calloc((size_t)num_clusters + 2U, sizeof(uint16_t));
+    drv->sync_pos1 = (uint32_t *)calloc((size_t)num_clusters + 2U, sizeof(uint32_t));
+    if ((drv->fat1 == NULL) || (drv->fat2 == NULL) || (drv->backing == NULL) || (drv->dirty_idx == NULL) ||
+        (drv->sync_owner == NULL) || (drv->sync_pos1 == NULL)) {
         vfat_clear_image_state(drv);
         return false;
     }
@@ -1298,6 +1441,7 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
     }
 
     drv->host_fingerprint = fp;
+    drv->fp_dirty = false;
     drv->last_scan_ms = vfat_now_ms();
     return true;
 }
@@ -1307,39 +1451,55 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
  * ========================================================================= */
 
 static vfat_dirty_cluster_t *vfat_find_dirty(vfat_dir_drive_t *drv, uint16_t cluster) {
-    size_t i;
-    for (i = 0U; i < drv->dirty_count; ++i) {
-        if (drv->dirty[i].cluster == cluster) {
-            return &drv->dirty[i];
-        }
+    if ((drv->dirty_idx == NULL) || (cluster >= (uint16_t)(drv->num_clusters + 2U)) ||
+        (drv->dirty_idx[cluster] == 0U)) {
+        return NULL;
     }
-    return NULL;
+    return &drv->dirty[drv->dirty_idx[cluster] - 1U];
 }
 
-static void vfat_read_clean_cluster(vfat_dir_drive_t *drv, uint16_t cluster, uint8_t *out_buf) {
+/* Read len bytes (len <= cluster_bytes) at byte offset `skip` of a clean cluster. Missing data
+ * (short or unreadable host file) reads as zeros. The backing file stays open (rd_fp) until
+ * vfat_rd_close(), which every request and every host modification calls. */
+static void vfat_read_clean_part(
+    vfat_dir_drive_t *drv,
+    uint16_t cluster,
+    uint32_t skip,
+    uint32_t len,
+    uint8_t *out_buf
+) {
     vfat_cluster_backing_t *bk;
-    memset(out_buf, 0, drv->cluster_bytes);
+    memset(out_buf, 0, len);
     if ((cluster < 2U) || (cluster >= (uint16_t)(drv->num_clusters + 2U))) {
         return;
     }
     bk = &drv->backing[cluster];
     if (bk->kind == (uint8_t)VFAT_BACKING_DIR) {
         if (bk->dir_bytes != NULL) {
-            memcpy(out_buf, bk->dir_bytes, drv->cluster_bytes);
+            memcpy(out_buf, bk->dir_bytes + skip, len);
         }
     } else if (bk->kind == (uint8_t)VFAT_BACKING_FILE) {
         if (bk->file_index < drv->backing_file_count) {
-            FILE *fp = fopen(drv->backing_files[bk->file_index].host_path, "rb");
-            if (fp != NULL) {
-                if (vfat_fseek64(fp, (uint64_t)bk->file_offset)) {
-                    if ((fread(out_buf, 1U, drv->cluster_bytes, fp) == 0U) && ferror(fp)) {
-                        memset(out_buf, 0, drv->cluster_bytes);
+            if ((drv->rd_fp != NULL) && (drv->rd_index != bk->file_index)) {
+                vfat_rd_close(drv);
+            }
+            if (drv->rd_fp == NULL) {
+                drv->rd_fp = fopen(drv->backing_files[bk->file_index].host_path, "rb");
+                drv->rd_index = bk->file_index;
+            }
+            if (drv->rd_fp != NULL) {
+                if (vfat_fseek64(drv->rd_fp, (uint64_t)bk->file_offset + (uint64_t)skip)) {
+                    if ((fread(out_buf, 1U, len, drv->rd_fp) == 0U) && ferror(drv->rd_fp)) {
+                        memset(out_buf, 0, len);
                     }
                 }
-                fclose(fp);
             }
         }
     }
+}
+
+static void vfat_read_clean_cluster(vfat_dir_drive_t *drv, uint16_t cluster, uint8_t *out_buf) {
+    vfat_read_clean_part(drv, cluster, 0U, drv->cluster_bytes, out_buf);
 }
 
 static void vfat_read_cluster(vfat_dir_drive_t *drv, uint16_t cluster, uint8_t *out_buf) {
@@ -1376,6 +1536,9 @@ static vfat_dirty_cluster_t *vfat_get_or_create_dirty(vfat_dir_drive_t *drv, uin
     vfat_read_clean_cluster(drv, cluster, dc->data);
     dc->dirty_gen = 0ULL;
     drv->dirty_count += 1U;
+    if (cluster < (uint16_t)(drv->num_clusters + 2U)) {
+        drv->dirty_idx[cluster] = (uint32_t)drv->dirty_count;
+    }
     return dc;
 }
 
@@ -1435,6 +1598,161 @@ static bool vfat_chain_valid_and_max_gen(
     return true;
 }
 
+/* Remember, for every cluster of the chain, where it now lives in the host file. */
+static void vfat_mark_chain_synced(vfat_dir_drive_t *drv, uint16_t start_cluster, uint32_t file_size) {
+    uint32_t need = (uint32_t)(((uint64_t)file_size + drv->cluster_bytes - 1U) / drv->cluster_bytes);
+    uint16_t cur = start_cluster;
+    uint32_t k;
+    for (k = 0U; k < need; ++k) {
+        if ((cur < 2U) || (cur >= (uint16_t)(drv->num_clusters + 2U))) {
+            return;
+        }
+        drv->sync_owner[cur] = start_cluster;
+        drv->sync_pos1[cur] = k + 1U;
+        cur = vfat_fat16_get(drv, cur);
+    }
+}
+
+/* A cluster must be (re)written when DOS wrote it since the last sync or when it lies (even
+ * partly) beyond the old end of the host file. */
+static bool vfat_cluster_needs_write(
+    vfat_dir_drive_t *drv,
+    const vfat_tracked_node_t *tn,
+    uint16_t cluster,
+    uint32_t index
+) {
+    const vfat_dirty_cluster_t *dc = vfat_find_dirty(drv, cluster);
+    if ((dc != NULL) && (dc->dirty_gen > tn->synced_gen)) {
+        return true;
+    }
+    return (((uint64_t)index + 1U) * drv->cluster_bytes) > tn->file_size;
+}
+
+/* Update an existing host file in place: write only the clusters that changed since the last
+ * sync (or that lie beyond the old end of the host file), then truncate/extend to file_size.
+ * Returns 1 = done, 0 = failed, -1 = not applicable (caller falls back to tmp + rename):
+ * different first cluster, host path no longer a plain file, or a cluster that is neither
+ * freshly written nor known to sit at its place in the host file. */
+static int vfat_update_host_file_in_place(
+    vfat_dir_drive_t *drv,
+    const vfat_tracked_node_t *tn,
+    uint16_t start_cluster,
+    uint32_t file_size
+) {
+    uint32_t need = (uint32_t)(((uint64_t)file_size + drv->cluster_bytes - 1U) / drv->cluster_bytes);
+    uint32_t k;
+    uint16_t cur;
+    FILE *fp;
+    uint8_t *cbuf;
+    bool ok = true;
+
+    if ((tn->first_cluster != start_cluster) || (start_cluster < 2U) || (file_size == 0UL) ||
+        (vfat_host_kind(tn->host_path) != VFAT_HOST_FILE)) {
+        return -1;
+    }
+
+    /* Pass 1: every cluster must be rewritten now or already be in place. */
+    cur = start_cluster;
+    for (k = 0U; k < need; ++k) {
+        if ((cur < 2U) || (cur >= (uint16_t)(drv->num_clusters + 2U))) {
+            return -1;
+        }
+        if (!vfat_cluster_needs_write(drv, tn, cur, k)) {
+            if ((drv->sync_owner[cur] != start_cluster) || (drv->sync_pos1[cur] != k + 1U)) {
+                return -1;
+            }
+        } else if (vfat_find_dirty(drv, cur) == NULL) {
+            /* Clean data would be read from the host file while it is being written. */
+            const vfat_cluster_backing_t *bk = &drv->backing[cur];
+            if ((bk->kind == (uint8_t)VFAT_BACKING_FILE) && (bk->file_index < drv->backing_file_count) &&
+                (strcmp(drv->backing_files[bk->file_index].host_path, tn->host_path) == 0) &&
+                ((uint64_t)bk->file_offset != (uint64_t)k * drv->cluster_bytes)) {
+                return -1;
+            }
+        }
+        cur = vfat_fat16_get(drv, cur);
+    }
+
+    cbuf = (uint8_t *)malloc(drv->cluster_bytes);
+    if (cbuf == NULL) {
+        return -1;
+    }
+    drv->fp_dirty = true;
+    {
+#if defined(_WIN32)
+        fp = fopen(tn->host_path, "r+b");
+#else
+        /* Never open through a symlink: O_NOFOLLOW + regular-file check on the descriptor. */
+        struct stat st;
+        int fd = open(tn->host_path, O_RDWR | O_NOFOLLOW);
+        fp = NULL;
+        if (fd >= 0) {
+            if ((fstat(fd, &st) == 0) && S_ISREG(st.st_mode)) {
+                fp = fdopen(fd, "r+b");
+            }
+            if (fp == NULL) {
+                close(fd);
+            }
+        }
+#endif
+    }
+    if (fp == NULL) {
+        free(cbuf);
+        return -1;
+    }
+    {
+        /* The host file must still be the one we wrote/read last (also catches a shrunk file). */
+        vfat_file_id_t now_id;
+#if defined(_WIN32)
+        vfat_file_id_from_path(tn->host_path, &now_id);
+#else
+        struct stat fst;
+        memset(&now_id, 0, sizeof(now_id));
+        if (fstat(fileno(fp), &fst) == 0) {
+            vfat_id_from_stat(&fst, &now_id);
+        }
+#endif
+        if (!vfat_file_id_equal(&now_id, &tn->host_id)) {
+            fclose(fp);
+            free(cbuf);
+            return -1;
+        }
+    }
+
+    /* A failed write leaves the host file partly updated; it is warned about by the caller
+     * and the whole update is retried on the next sync (tn->synced_gen is not advanced). */
+    cur = start_cluster;
+    for (k = 0U; ok && (k < need); ++k) {
+        uint64_t off = (uint64_t)k * drv->cluster_bytes;
+        if (vfat_cluster_needs_write(drv, tn, cur, k)) {
+            uint32_t chunk = (uint32_t)(((uint64_t)file_size - off) > drv->cluster_bytes
+                                            ? drv->cluster_bytes : ((uint64_t)file_size - off));
+            vfat_read_cluster(drv, cur, cbuf);
+            ok = vfat_fseek64(fp, off) && (fwrite(cbuf, 1U, (size_t)chunk, fp) == (size_t)chunk);
+        }
+        cur = vfat_fat16_get(drv, cur);
+    }
+    free(cbuf);
+    vfat_rd_close(drv);
+    if (ok) {
+        ok = (fflush(fp) == 0);
+    }
+    if (ok) {
+#if defined(_WIN32)
+        ok = (_chsize_s(_fileno(fp), (__int64)file_size) == 0);
+#else
+        ok = (ftruncate(fileno(fp), (off_t)file_size) == 0);
+#endif
+    }
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    if (ok) {
+        vfat_mark_chain_synced(drv, start_cluster, file_size);
+    }
+    return ok ? 1 : 0;
+}
+
 static bool vfat_write_chain_to_host_file(
     vfat_dir_drive_t *drv,
     uint16_t start_cluster,
@@ -1461,6 +1779,7 @@ static bool vfat_write_chain_to_host_file(
         }
     }
 
+    drv->fp_dirty = true;
     fp = vfat_open_new_tmp(tmp_path);
     if (fp == NULL) {
         return false;
@@ -1495,6 +1814,7 @@ static bool vfat_write_chain_to_host_file(
     }
 
     free(cbuf);
+    vfat_rd_close(drv); /* the old host file is about to be replaced */
     if (fclose(fp) != 0) {
         vfat_host_unlink(tmp_path);
         return false;
@@ -1503,6 +1823,7 @@ static bool vfat_write_chain_to_host_file(
         vfat_host_unlink(tmp_path);
         return false;
     }
+    vfat_mark_chain_synced(drv, start_cluster, file_size);
     return true;
 }
 
@@ -1642,6 +1963,7 @@ static void vfat_sync_walk_dir(
                     /* Adopt only a real directory; never follow a symlink or reuse a file. */
                     int kind = vfat_host_kind(host_child);
                     if (kind == VFAT_HOST_NONE) {
+                        drv->fp_dirty = true;
                         vfat_host_mkdir(host_child);
                         kind = vfat_host_kind(host_child);
                     }
@@ -1685,7 +2007,12 @@ static void vfat_sync_walk_dir(
                                    (max_gen > tn->synced_gen);
                     tn->seen_in_walk = true;
                     if (changed) {
-                        if (vfat_write_chain_to_host_file(drv, fclus, fsize, tn->host_path)) {
+                        int upd = vfat_update_host_file_in_place(drv, tn, fclus, fsize);
+                        if (upd < 0) {
+                            upd = vfat_write_chain_to_host_file(drv, fclus, fsize, tn->host_path) ? 1 : 0;
+                        }
+                        if (upd == 1) {
+                            vfat_file_id_from_path(tn->host_path, &tn->host_id);
                             tn->file_size = fsize;
                             tn->first_cluster = fclus;
                             tn->synced_gen = max_gen;
@@ -1739,12 +2066,15 @@ static void vfat_sync_to_host(vfat_dir_drive_t *drv) {
                     (void)vfat_get_or_create_dirty(drv, c);
                 }
             }
+            vfat_rd_close(drv);
+            drv->fp_dirty = true;
             vfat_host_unlink(drv->tracked[i].host_path);
         }
     }
     for (i = drv->tracked_count; i > 0U; --i) {
         size_t idx = i - 1U;
         if ((!drv->tracked[idx].seen_in_walk) && drv->tracked[idx].is_dir) {
+            drv->fp_dirty = true;
             vfat_host_rmdir(drv->tracked[idx].host_path);
         }
     }
@@ -1761,14 +2091,17 @@ static void vfat_sync_to_host(vfat_dir_drive_t *drv) {
             }
         }
         drv->tracked_count = dst;
+        drv->tracked_hash_cap = 0U; /* indices moved */
     }
+    vfat_rd_close(drv);
 
     drv->has_in_flight_writes = any_in_flight;
 
     /* Update expected host fingerprint so our own DOS writes never trigger MEDIA_CHANGED */
     /* After a collision keep the old fingerprint so the next media check sees the host
      * change and rebuilds from the host (host wins). */
-    if ((!any_in_flight) && (!drv->sync_collision)) {
+    if ((!any_in_flight) && (!drv->sync_collision) && drv->fp_dirty) {
+        drv->fp_dirty = false;
         drv->host_fingerprint = compute_host_fingerprint(drv->root_path, NULL);
         drv->last_scan_ms = vfat_now_ms();
     }
@@ -1943,15 +2276,8 @@ static void vfat_read_one_sector(vfat_dir_drive_t *drv, uint32_t lba, uint8_t ou
             memcpy(out_sec, &dc->data[(size_t)sec_in_cluster * VFAT_BPS], VFAT_BPS);
             return;
         }
-        {
-            uint8_t *cbuf = (uint8_t *)malloc(drv->cluster_bytes);
-            if (cbuf != NULL) {
-                vfat_read_clean_cluster(drv, cluster, cbuf);
-                memcpy(out_sec, &cbuf[(size_t)sec_in_cluster * VFAT_BPS], VFAT_BPS);
-                free(cbuf);
-                return;
-            }
-        }
+        vfat_read_clean_part(drv, cluster, sec_in_cluster * VFAT_BPS, VFAT_BPS, out_sec);
+        return;
     }
     memset(out_sec, 0, VFAT_BPS);
 }
@@ -1980,6 +2306,7 @@ uint16_t vfat_dir_read_sectors(
     for (i = 0U; i < sector_count; ++i) {
         vfat_read_one_sector(drv, start_lba + (uint32_t)i, &out_buf[(size_t)i * VFAT_BPS]);
     }
+    vfat_rd_close(drv);
 
     if (out_transferred != NULL) {
         *out_transferred = sector_count;
@@ -2047,6 +2374,7 @@ uint16_t vfat_dir_write_sectors(
             uint32_t sec_in_cluster = rel % (uint32_t)drv->spc;
             vfat_dirty_cluster_t *dc = vfat_get_or_create_dirty(drv, cluster);
             if (dc == NULL) {
+                vfat_rd_close(drv);
                 return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_WRITE_FAULT);
             }
             memcpy(&dc->data[(size_t)sec_in_cluster * VFAT_BPS], src, VFAT_BPS);
@@ -2054,6 +2382,7 @@ uint16_t vfat_dir_write_sectors(
         }
     }
 
+    vfat_rd_close(drv);
     vfat_sync_to_host(drv);
 
     if (out_transferred != NULL) {
