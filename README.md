@@ -109,19 +109,19 @@ Changes you make in the folder on the modern PC show up on the DOS PC right away
 
 ## Example 2: Access a DOS PC from a modern PC
 
-On the DOS PC, start the server (the original `INTERSVR` works too):
+On the DOS PC, start the server. Without drive letters it shares all local drives (the original `INTERSVR` works too):
 
 ```bat
-OPENSVR C: /COM1
+OPENSVR /COM1
 ```
 
 On the modern PC:
 
 ```bash
-openlnk --port /dev/ttyUSB0 info                    # show remote drives
-openlnk --port /dev/ttyUSB0 --unit C ls             # list files on C:
-openlnk --port /dev/ttyUSB0 --unit C get CONFIG.SYS -o config.sys
-openlnk --port /dev/ttyUSB0 --unit C shell          # interactive session
+openlnk --port /dev/ttyUSB0 info                       # show remote drives
+openlnk --port /dev/ttyUSB0 ls C:                      # list files on C:
+openlnk --port /dev/ttyUSB0 get C:/CONFIG.SYS -o config.sys
+openlnk --port /dev/ttyUSB0 shell                      # interactive session
 ```
 
 ---
@@ -212,7 +212,16 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--force-echo` | Slower but safer transfers for very old PCs (XT/8250) |
 
-All commands work with subfolders, e.g. `openlnk --port COM3 --unit C get DOS/EDIT.COM -o edit.com`. More options: `openlnk --help`.
+Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT -o readme.txt` (`/` and `\` both work). A drive in the path overrides `--unit`. More options: `openlnk --help`.
+
+In the `shell`, you move around like in DOS: `D:` switches drives, `cd GAMES`, `cd ..` and `cd \` change the directory, and relative paths start from there:
+
+```text
+openlnk C:\> D:
+openlnk D:\> cd GAMES
+openlnk D:\GAMES> get README.TXT readme.txt
+openlnk D:\GAMES> put savegame.dat
+```
 
 ---
 

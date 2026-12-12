@@ -645,6 +645,24 @@ static bool parse_unit_spec(const char *spec, uint8_t *out_unit) {
     return false;
 }
 
+/* A remote path may start with a drive letter ("D:\\DOS\\EDIT.COM",
+ * "d:/dos/edit.com", "D:"); it then overrides the unit from --unit or the
+ * shell. Returns the path after the "X:" and any leading '\\' or '/'
+ * (all remote paths are from the root), and updates *unit. */
+static const char *split_drive(const char *path, uint8_t *unit) {
+    if (path == NULL) {
+        return NULL;
+    }
+    if (isalpha((unsigned char)path[0]) && (path[1] == ':')) {
+        *unit = (uint8_t)(toupper((unsigned char)path[0]) - 'A');
+        path = &path[2];
+    }
+    while ((*path == '\\') || (*path == '/')) {
+        ++path;
+    }
+    return path;
+}
+
 static const char *dos_err_name(uint16_t status) {
     if ((status & OLNK_DOS_STATUS_ERROR) == 0U) {
         return "OK";
@@ -1557,6 +1575,7 @@ static int cmd_ls(olnk_client_t *cli, uint8_t unit, const char *subdir) {
     remote_fat_vol_t vol;
     fat_dirent_t dir;
 
+    subdir = split_drive(subdir, &unit);
     if (!remote_fat_mount(cli, unit, &vol)) {
         return 1;
     }
@@ -1682,6 +1701,8 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
     bool close_out = false;
     uint32_t fsize = 0UL;
     bool ok;
+
+    remote_path = split_drive(remote_path, &unit);
 
     if ((out_path != NULL) && (strcmp(out_path, "-") != 0)) {
         out_fp = fopen(out_path, "wb");
@@ -1911,7 +1932,7 @@ static int cmd_put(
 ) {
     FILE *fp;
     long sz;
-    const char *target = remote_path;
+    const char *target = split_drive(remote_path, &unit);
     bool ok;
 
     if ((target == NULL) || (target[0] == '\0')) {
@@ -1958,6 +1979,7 @@ static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) 
     uint8_t pat83[11];
     char leaf_name[16];
     fat_dirent_t existing;
+
     uint32_t slot_lba = 0UL;
     uint16_t slot_off = 0U;
     uint16_t dir_cluster = 0U;
@@ -1967,6 +1989,7 @@ static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) 
     uint32_t dir_lba;
     olnk_sector_io_resp_t ior;
 
+    remote_path = split_drive(remote_path, &unit);
     if (!remote_fat_mount(cli, unit, &vol)) {
         return 1;
     }
@@ -2046,6 +2069,8 @@ static int cmd_rm(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
     fat_dirent_t ent;
     olnk_sector_io_resp_t ior;
 
+
+    remote_path = split_drive(remote_path, &unit);
     if (!remote_fat_mount(cli, unit, &vol)) {
         return 1;
     }
@@ -2403,16 +2428,120 @@ static int run_self_test(void) {
     return 0;
 }
 
+/* Interactive shell state: current drive and a current directory per drive
+ * (like DOS), stored without drive letter or leading backslash ("DOS\UTIL"). */
+#define SHELL_PATH_MAX 128U
+#define SHELL_MAX_DEPTH 16U
+
+typedef struct {
+    uint8_t unit;
+    char cwd[OLNK_MAX_DRIVES][SHELL_PATH_MAX];
+} shell_state_t;
+
+/* Turns a shell argument into an absolute "X:\A\B" path: an optional drive
+ * letter, then either an absolute path (leading '\' or '/') or one relative to
+ * that drive's current directory; "." and ".." are resolved. */
+static bool shell_resolve(const shell_state_t *sh, const char *arg, uint8_t *out_unit,
+                          char *out, size_t cap) {
+    char tmp[2U * SHELL_PATH_MAX];
+    char comps[SHELL_MAX_DEPTH][13];
+    size_t depth = 0U;
+    size_t pos;
+    size_t i;
+    uint8_t unit = sh->unit;
+    const char *rest = split_drive((arg != NULL) ? arg : "", &unit);
+    char *tok;
+
+    if (unit >= OLNK_MAX_DRIVES) {
+        return false;
+    }
+    if ((rest[0] == '\\') || (rest[0] == '/')) {
+        (void)snprintf(tmp, sizeof(tmp), "%s", rest);
+    } else {
+        (void)snprintf(tmp, sizeof(tmp), "%s\\%s", sh->cwd[unit], rest);
+    }
+    for (tok = strtok(tmp, "\\/"); tok != NULL; tok = strtok(NULL, "\\/")) {
+        if (strcmp(tok, ".") == 0) {
+            continue;
+        }
+        if (strcmp(tok, "..") == 0) {
+            if (depth > 0U) {
+                depth -= 1U;
+            }
+            continue;
+        }
+        if ((depth >= SHELL_MAX_DEPTH) || (strlen(tok) > 12U)) {
+            return false;
+        }
+        (void)snprintf(comps[depth], sizeof(comps[depth]), "%s", tok);
+        depth += 1U;
+    }
+    pos = (size_t)snprintf(out, cap, "%c:", (char)('A' + (char)unit));
+    for (i = 0U; (i < depth) && (pos < cap); ++i) {
+        pos += (size_t)snprintf(&out[pos], cap - pos, "\\%s", comps[i]);
+    }
+    if (depth == 0U) {
+        (void)snprintf(&out[pos], (pos < cap) ? (cap - pos) : 0U, "\\");
+    }
+    *out_unit = unit;
+    return pos < cap;
+}
+
+/* True if `path` ("X:\..." from shell_resolve) is an existing directory. */
+static bool shell_is_dir(olnk_client_t *cli, uint8_t unit, const char *path) {
+    remote_fat_vol_t vol;
+    fat_dirent_t ent;
+    const char *rest = split_drive(path, &unit);
+
+    if (!remote_fat_mount(cli, unit, &vol)) {
+        return false;
+    }
+    return resolve_fat_path(cli, &vol, rest, &ent) && ent.is_dir;
+}
+
+/* cd / "X:": change drive and/or directory if the target exists. */
+static void shell_chdir(olnk_client_t *cli, shell_state_t *sh, const char *arg) {
+    char full[SHELL_PATH_MAX + 4U];
+    uint8_t unit = sh->unit;
+    const char *rest;
+    size_t len;
+
+    if (!shell_resolve(sh, arg, &unit, full, sizeof(full))) {
+        printf("Invalid path: %s\n", arg);
+        return;
+    }
+    if (!shell_is_dir(cli, unit, full)) {
+        printf("Not a directory: %s\n", full);
+        return;
+    }
+    rest = &full[2];
+    while (*rest == '\\') {
+        ++rest;
+    }
+    len = strlen(rest);
+    if (len >= sizeof(sh->cwd[unit])) {
+        printf("Path too long: %s\n", full);
+        return;
+    }
+    memcpy(sh->cwd[unit], rest, len + 1U);
+    sh->unit = unit;
+}
+
 static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
     char line[256];
-    uint8_t cur_unit = default_unit;
+    static shell_state_t sh;
+    char full[SHELL_PATH_MAX + 4U];
+    char full2[SHELL_PATH_MAX + 4U];
+    uint8_t u;
 
-    printf("OpenLNK interactive shell (unit %c:, %lu bps). Type 'help' or 'quit'.\n",
-           (char)('A' + (char)cur_unit),
+    memset(&sh, 0, sizeof(sh));
+    sh.unit = default_unit;
+    printf("OpenLNK interactive shell (drive %c:, %lu bps). Type 'help' or 'quit'.\n",
+           (char)('A' + (char)sh.unit),
            (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx));
 
     while (!g_stop_requested) {
-        printf("openlnk %c:> ", (char)('A' + (char)cur_unit));
+        printf("openlnk %c:\\%s> ", (char)('A' + (char)sh.unit), sh.cwd[sh.unit]);
         fflush(stdout);
 
         /* Poll stdin while keeping the MS-DOS server link alive with keepalives */
@@ -2475,53 +2604,87 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
             if ((strcmp(cmd, "quit") == 0) || (strcmp(cmd, "exit") == 0)) {
                 break;
             } else if (strcmp(cmd, "help") == 0) {
-                printf("Commands: info | unit <L|N> | ls [dir] | cat <file> | get <file> <out> | put <local> [remote] | mkdir <dir> | rm <path> | dump <out> [count] | ping | quit\n");
+                printf("Commands: info | cd [path] | X: | ls [path] | cat <file> | get <file> <out> |\n"
+                       "          put <local> [remote] | mkdir <dir> | rm <path> | dump <out> [count] |\n"
+                       "          ping | quit\n"
+                       "Remote paths may include a drive (D:\\GAMES) and are relative to the\n"
+                       "current directory unless they start with \\ or /.\n");
             } else if (strcmp(cmd, "info") == 0) {
                 (void)cmd_info(cli);
+            } else if (isalpha((unsigned char)cmd[0]) && (cmd[1] == ':') && (cmd[2] == '\0')) {
+                shell_chdir(cli, &sh, cmd);           /* "D:" switches drive, like DOS */
+            } else if ((strcmp(cmd, "cd") == 0) || (strcmp(cmd, "chdir") == 0)) {
+                if (arg1 != NULL) {
+                    shell_chdir(cli, &sh, arg1);
+                } else {
+                    printf("%c:\\%s\n", (char)('A' + (char)sh.unit), sh.cwd[sh.unit]);
+                }
             } else if (strcmp(cmd, "unit") == 0) {
-                uint8_t u = cur_unit;
                 if ((arg1 != NULL) && parse_unit_spec(arg1, &u)) {
-                    cur_unit = u;
+                    char drv[3];
+                    drv[0] = (char)('A' + (char)u);
+                    drv[1] = ':';
+                    drv[2] = '\0';
+                    shell_chdir(cli, &sh, drv);
                 } else {
                     printf("Usage: unit <A..Z | 0..25>\n");
                 }
             } else if ((strcmp(cmd, "ls") == 0) || (strcmp(cmd, "dir") == 0)) {
-                (void)cmd_ls(cli, cur_unit, arg1);
+                if (shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
+                    (void)cmd_ls(cli, u, full);
+                } else {
+                    printf("Invalid path: %s\n", arg1);
+                }
             } else if (strcmp(cmd, "cat") == 0) {
-                if (arg1 != NULL) {
-                    (void)cmd_get(cli, cur_unit, arg1, "-");
+                if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
+                    (void)cmd_get(cli, u, full, "-");
                     putchar('\n');
                 } else {
                     printf("Usage: cat <remote_path>\n");
                 }
             } else if (strcmp(cmd, "get") == 0) {
-                if ((arg1 != NULL) && (arg2 != NULL)) {
-                    (void)cmd_get(cli, cur_unit, arg1, arg2);
+                if ((arg1 != NULL) && (arg2 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
+                    (void)cmd_get(cli, u, full, arg2);
                 } else {
                     printf("Usage: get <remote_path> <local_file>\n");
                 }
             } else if (strcmp(cmd, "put") == 0) {
                 if (arg1 != NULL) {
-                    (void)cmd_put(cli, cur_unit, arg1, arg2);
+                    /* Without a remote name, upload into the current directory */
+                    const char *name = arg2;
+                    if (name == NULL) {
+                        const char *q;
+                        name = arg1;
+                        for (q = arg1; *q != '\0'; ++q) {
+                            if ((*q == '/') || (*q == '\\')) {
+                                name = q + 1;
+                            }
+                        }
+                    }
+                    if (shell_resolve(&sh, name, &u, full2, sizeof(full2))) {
+                        (void)cmd_put(cli, u, arg1, full2);
+                    } else {
+                        printf("Invalid path: %s\n", name);
+                    }
                 } else {
                     printf("Usage: put <local_file> [remote_path]\n");
                 }
             } else if (strcmp(cmd, "mkdir") == 0) {
-                if (arg1 != NULL) {
-                    (void)cmd_mkdir(cli, cur_unit, arg1);
+                if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
+                    (void)cmd_mkdir(cli, u, full);
                 } else {
                     printf("Usage: mkdir <remote_path>\n");
                 }
             } else if (strcmp(cmd, "rm") == 0) {
-                if (arg1 != NULL) {
-                    (void)cmd_rm(cli, cur_unit, arg1);
+                if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
+                    (void)cmd_rm(cli, u, full);
                 } else {
                     printf("Usage: rm <remote_path>\n");
                 }
             } else if (strcmp(cmd, "dump") == 0) {
                 if (arg1 != NULL) {
                     uint32_t cnt = (arg2 != NULL) ? (uint32_t)strtoul(arg2, NULL, 10) : 0UL;
-                    (void)cmd_dump(cli, cur_unit, arg1, 0UL, cnt);
+                    (void)cmd_dump(cli, sh.unit, arg1, 0UL, cnt);
                 } else {
                     printf("Usage: dump <local_img> [sector_count]\n");
                 }
@@ -2554,6 +2717,7 @@ static void print_usage(void) {
     printf("Options:\n");
     printf("  --baud <rate>        Max negotiated baud (1200..115200, default 115200)\n");
     printf("  --unit <L|N>         Target server drive letter (e.g. C) or unit index (0..25)\n");
+    printf("                       (a drive in the remote path, e.g. D:\\GAMES\\X.TXT, overrides it)\n");
     printf("  --retries <N>        Phase A sync retries (default 25)\n");
     printf("  --force-echo         Force byte-by-byte Echo pacing on TX (for XT/8250 without /V)\n");
     printf("  --burst              Allow Burst (no-echo) RX from server (default: Echo-Paced RX)\n");
