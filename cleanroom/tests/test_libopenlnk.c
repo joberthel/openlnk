@@ -1928,6 +1928,88 @@ static void test_lpt_printer_redirection(void) {
     }
 }
 
+typedef struct {
+    int attempt;
+    int state;
+    uint8_t hdr;
+    uint8_t ack[4];
+    size_t ack_len;
+    uint8_t wire[OLNK_FXB_FRAME_BUF_SIZE];
+    size_t wire_len;
+} retry_fake_t;
+
+static int retry_fake_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    retry_fake_t *f = (retry_fake_t *)ud;
+    (void)timeout_ms;
+    if ((f->ack_len == 0U) || (len == 0U)) {
+        return 0;
+    }
+    buf[0] = f->ack[0];
+    f->ack[0] = f->ack[1];
+    f->ack[1] = f->ack[2];
+    f->ack_len--;
+    return 1;
+}
+
+static int retry_fake_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
+    retry_fake_t *f = (retry_fake_t *)ud;
+    (void)timeout_ms;
+    if (f->state == 0) {
+        f->attempt++;
+        f->hdr = buf[0];
+        /* attempt 1: wrong header ACK; attempt 2: valid burst-mode ACK */
+        f->ack[0] = (f->attempt == 1) ? f->hdr : (uint8_t)(~f->hdr & 0xFBU);
+        f->ack_len = 1U;
+        f->state = (f->attempt == 1) ? 0 : 1;
+    } else {
+        memcpy(f->wire, buf, len);
+        f->wire_len = len;
+        f->ack[0] = f->hdr;
+        f->ack_len = 1U;
+        f->state = 2;
+    }
+    return (int)len;
+}
+
+static void rcopy_retry_check(uint16_t chunk) {
+    static retry_fake_t fake;
+    static olnk_rcopy_sender_t sender;
+    static uint8_t data[1024];
+    uint8_t expect[OLNK_FXB_HEADER_SIZE + 1024U];
+    size_t expect_len = 0U;
+    size_t len_bytes;
+    olnk_transport_t tr;
+    olnk_fxb_header_t hdr;
+    size_t i;
+
+    memset(&fake, 0, sizeof(fake));
+    for (i = 0U; i < sizeof(data); ++i) {
+        data[i] = (uint8_t)(i * 7U + 3U);
+    }
+    tr.read = retry_fake_read;
+    tr.write = retry_fake_write;
+    tr.set_baud = NULL;
+    tr.user_data = &fake;
+    EXPECT_EQ_U32(olnk_rcopy_sender_init(&sender, tr), OLNK_OK);
+    sender.frame_timeout_ms = 1UL;
+    EXPECT_EQ_U32(olnk_fxb_init_header(&hdr, (uint8_t)OLNK_FXB_OP_WRITE_DATA, "T.BIN",
+                                        0x20U, 1U, 1U, 5000UL, 0U), OLNK_OK);
+    EXPECT_EQ_U32(olnk_rcopy_send_file_chunk(&sender, &hdr, data, chunk, 0UL), OLNK_OK);
+    EXPECT_EQ_U32((uint32_t)fake.attempt, 2U);
+    EXPECT_EQ_U32(olnk_fxb_encode_write_data(&hdr, data, chunk, expect, sizeof(expect), &expect_len), OLNK_OK);
+
+    len_bytes = (expect_len <= 255U) ? 1U : 2U;
+    EXPECT_EQ_U32((uint32_t)fake.wire_len, (uint32_t)(len_bytes + expect_len + 2U));
+    EXPECT_TRUE(memcmp(&fake.wire[len_bytes], expect, expect_len) == 0);
+    EXPECT_EQ_U32(olnk_crc16_genibus(fake.wire, fake.wire_len - 2U),
+                  (uint32_t)(((uint32_t)fake.wire[fake.wire_len - 2U] << 8) | fake.wire[fake.wire_len - 1U]));
+}
+
+static void test_rcopy_retry_resends_identical_payload(void) {
+    rcopy_retry_check(50U);  /* short frame (payload <= 255) */
+    rcopy_retry_check(500U); /* long frame */
+}
+
 int main(void) {
     test_crc16_genibus_and_residue();
     test_protocol_tokens_and_wire_framing();
@@ -1941,6 +2023,7 @@ int main(void) {
     test_fxb_codec_and_fixture_parity();
     test_rcopy_loopback_phase1_to_phase3();
     test_rcopy_slow_pc_falls_back_to_echo();
+    test_rcopy_retry_resends_identical_payload();
     test_rcopy_phase1_verifies_upload();
     test_lpt_printer_redirection();
 

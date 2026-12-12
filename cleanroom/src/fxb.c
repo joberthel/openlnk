@@ -229,28 +229,31 @@ static olnk_status_t fxb_send_frame_once(
     bool is_short = (payload_len <= 255U);
     uint8_t hdr = olnk_hdr_make(is_short, false, sender->echo_pacing, sender->seq);
     size_t len_bytes = is_short ? 1U : 2U;
-    size_t frame_len = 1U + len_bytes + (size_t)payload_len + 2U;
+    /* The payload always lives at frame_buf[3] so it is never shifted (a
+     * retry must resend identical bytes). The wire frame (len, payload, CRC)
+     * starts at frame_buf[3 - len_bytes]. */
+    size_t start = 3U - len_bytes;
+    size_t end = 3U + (size_t)payload_len + 2U;
     uint8_t ack_hdr = 0U;
     uint8_t final_ack = 0U;
     bool echo_mode = false;
     uint16_t crc;
     olnk_status_t st;
 
-    if (frame_len > sizeof(sender->frame_buf)) {
+    if (end > sizeof(sender->frame_buf)) {
         return OLNK_ERR_BUFFER_OVERFLOW;
     }
 
-    sender->frame_buf[0] = hdr;
     if (is_short) {
-        sender->frame_buf[1] = (uint8_t)payload_len;
+        sender->frame_buf[2] = (uint8_t)payload_len;
     } else {
         olnk_write_u16_le(&sender->frame_buf[1], payload_len);
     }
-    if (payload_len > 0U) {
-        memmove(&sender->frame_buf[1U + len_bytes], payload, (size_t)payload_len);
+    if ((payload_len > 0U) && (payload != &sender->frame_buf[3])) {
+        memmove(&sender->frame_buf[3], payload, (size_t)payload_len);
     }
-    crc = olnk_crc16_genibus(&sender->frame_buf[1], len_bytes + (size_t)payload_len);
-    olnk_write_u16_be(&sender->frame_buf[1U + len_bytes + (size_t)payload_len], crc);
+    crc = olnk_crc16_genibus(&sender->frame_buf[start], len_bytes + (size_t)payload_len);
+    olnk_write_u16_be(&sender->frame_buf[3U + (size_t)payload_len], crc);
 
     st = fxb_write_all(&sender->transport, &hdr, 1U, sender->frame_timeout_ms);
     if (st != OLNK_OK) {
@@ -267,8 +270,8 @@ static olnk_status_t fxb_send_frame_once(
 
     if (echo_mode) {
         size_t i;
-        size_t echo_limit = frame_len - 1U; /* crc_lo is not echoed */
-        for (i = 1U; i < echo_limit; ++i) {
+        size_t echo_limit = end - 1U; /* crc_lo is not echoed */
+        for (i = start; i < echo_limit; ++i) {
             uint8_t echoed = 0U;
             st = fxb_write_all(&sender->transport, &sender->frame_buf[i], 1U, sender->frame_timeout_ms);
             if (st != OLNK_OK) {
@@ -282,12 +285,12 @@ static olnk_status_t fxb_send_frame_once(
                 return OLNK_ERR_PROTOCOL;
             }
         }
-        st = fxb_write_all(&sender->transport, &sender->frame_buf[frame_len - 1U], 1U, sender->frame_timeout_ms);
+        st = fxb_write_all(&sender->transport, &sender->frame_buf[end - 1U], 1U, sender->frame_timeout_ms);
         if (st != OLNK_OK) {
             return st;
         }
     } else {
-        st = fxb_write_all(&sender->transport, &sender->frame_buf[1], frame_len - 1U, sender->frame_timeout_ms);
+        st = fxb_write_all(&sender->transport, &sender->frame_buf[start], end - start, sender->frame_timeout_ms);
         if (st != OLNK_OK) {
             return st;
         }
