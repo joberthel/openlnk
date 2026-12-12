@@ -39,6 +39,10 @@
 #include "openlnk/version.h"
 #include "vfat_dir.h"
 
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+#include "fxb_embedded.h"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1083,21 +1087,32 @@ static int run_rcopy_over_transport(
     static uint8_t fxb_com_buf[16384U];
     static olnk_rcopy_sender_t sender;
     uint8_t chunk_buf[OLNK_FXB_MAX_CHUNK];
-    FILE *fxb_fp;
     size_t fxb_len;
     olnk_status_t st;
     size_t k;
 
-    fxb_fp = fopen(fxb_com_path, "rb");
-    if (fxb_fp == NULL) {
-        fprintf(stderr, "[opensvr] ERROR: Failed to open FXB binary '%s'\n", fxb_com_path);
-        return 1;
-    }
-    fxb_len = fread(fxb_com_buf, 1U, sizeof(fxb_com_buf), fxb_fp);
-    fclose(fxb_fp);
-    if (fxb_len == 0U) {
-        fprintf(stderr, "[opensvr] ERROR: FXB binary '%s' is empty\n", fxb_com_path);
-        return 1;
+    if (fxb_com_path != NULL) {
+        FILE *fxb_fp = fopen(fxb_com_path, "rb");
+        if (fxb_fp == NULL) {
+            fprintf(stderr, "[opensvr] ERROR: Failed to open FXB binary '%s'\n", fxb_com_path);
+            return 1;
+        }
+        fxb_len = fread(fxb_com_buf, 1U, sizeof(fxb_com_buf), fxb_fp);
+        fclose(fxb_fp);
+        if (fxb_len == 0U) {
+            fprintf(stderr, "[opensvr] ERROR: FXB binary '%s' is empty\n", fxb_com_path);
+            return 1;
+        }
+    } else {
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+        fxb_len = sizeof(g_fxb_embedded);
+        memcpy(fxb_com_buf, g_fxb_embedded, fxb_len);
+        fxb_com_path = "embedded FXB.COM";
+#else
+        fprintf(stderr, "[opensvr] ERROR: This opensvr build has no embedded FXB.COM; "
+                        "use --rcopy <FXB.COM> <file1> [file2...]\n");
+        return 2;
+#endif
     }
 
     st = olnk_rcopy_sender_init(&sender, tr);
@@ -1896,6 +1911,33 @@ static int run_posix_rcopy(
  * CLI Argument Parsing & Entrypoint
  * ========================================================================= */
 
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+/* True if `path` names FXB.COM (any directory, any case): an explicit
+ * receiver passed as `--rcopy FXB.COM <files...>` to an embedded build. */
+static bool rcopy_is_fxb_path(const char *path) {
+    const char *base = path;
+    const char *want = "FXB.COM";
+    const char *p;
+    size_t i;
+
+    for (p = path; *p != '\0'; ++p) {
+        if ((*p == '/') || (*p == '\\')) {
+            base = p + 1;
+        }
+    }
+    for (i = 0U; want[i] != '\0'; ++i) {
+        char c = base[i];
+        if ((c >= 'a') && (c <= 'z')) {
+            c = (char)(c - 'a' + 'A');
+        }
+        if (c != want[i]) {
+            return false;
+        }
+    }
+    return base[i] == '\0';
+}
+#endif
+
 static void print_usage(void) {
     printf("opensvr (libopenlnk %s — MS-DOS 6.22 INTERSVR clean-room server)\n",
            OLNK_VERSION_STRING);
@@ -1904,9 +1946,17 @@ static void print_usage(void) {
     printf("  opensvr --self-test\n");
     printf("  opensvr --port <tty/pty> --image <disk.vhd|disk.img> [options]\n");
     printf("  opensvr --pipe <prefix>  --dir <folder> [options]\n");
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+    printf("  opensvr --port <tty/pty> --rcopy [fxb.com] <file1> [file2...]\n");
+#else
     printf("  opensvr --port <tty/pty> --rcopy <fxb.com> <file1> [file2...]\n");
+#endif
     printf("Options:\n");
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+    printf("  --rcopy <f...>       Bootstrap a bare DOS PC via CTTY COM1 + FXB.COM (embedded)\n");
+#else
     printf("  --rcopy <fxb> <f...> Bootstrap a bare DOS PC via CTTY COM1 + FXB.COM\n");
+#endif
     printf("  --image <path>       Attach RAW/VHD FAT12/FAT16 disk image (auto unit)\n");
     printf("  --dir <folder>       Share host folder as Virtual FAT16 drive (read-write + live refresh)\n");
     printf("  --drive <L>:<path>   Map image or folder to explicit server letter (e.g. C:~/dos_share)\n");
@@ -1940,6 +1990,7 @@ int main(int argc, char **argv) {
     uint32_t pace_us = 0UL;
     uint32_t idle_timeout_ms = 60000UL;
     const char *rcopy_fxb_path = NULL;
+    bool rcopy_mode = false;
     const char *rcopy_files[32];
     size_t rcopy_file_count = 0U;
     bool read_only = false;
@@ -2032,8 +2083,18 @@ int main(int argc, char **argv) {
             idle_timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
             verbose = true;
-        } else if ((strcmp(argv[i], "--rcopy") == 0) && ((i + 2) < argc)) {
+        } else if ((strcmp(argv[i], "--rcopy") == 0) && ((i + 1) < argc)) {
+            rcopy_mode = true;
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+            /* An explicit receiver (`--rcopy FXB.COM files...`) overrides the
+             * embedded copy, so the documented syntax keeps working. */
+            if (rcopy_is_fxb_path(argv[i + 1])) {
+                rcopy_fxb_path = argv[++i];
+            }
+#else
+            /* No embedded receiver: the first argument is always FXB.COM. */
             rcopy_fxb_path = argv[++i];
+#endif
             while (((i + 1) < argc) && (argv[i + 1][0] != '-')) {
                 if (rcopy_file_count < (sizeof(rcopy_files) / sizeof(rcopy_files[0]))) {
                     rcopy_files[rcopy_file_count++] = argv[++i];
@@ -2042,7 +2103,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (rcopy_file_count == 0U) {
-                fprintf(stderr, "[opensvr] ERROR: --rcopy requires <fxb.com> <file1> [file2...]\n");
+                fprintf(stderr, "[opensvr] ERROR: --rcopy requires at least one file to copy\n");
                 return 2;
             }
         } else {
@@ -2057,7 +2118,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (rcopy_fxb_path != NULL) {
+    if (rcopy_mode) {
 #if defined(_WIN32)
         return run_win32_rcopy(
             port_path,

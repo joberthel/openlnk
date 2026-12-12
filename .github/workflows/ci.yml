@@ -184,6 +184,40 @@ jobs:
             cleanroom/dos/build/OPENLNKX.MAP
             cleanroom/dos/build/OPENLNK.MAP
 
+  desktop-embedded-fxb:
+    name: Desktop with embedded FXB.COM (Linux)
+    needs: dos-16bit-watcom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download FXB.COM from the DOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: openlnk-dos-16bit-binaries
+          path: dos16
+
+      - name: Build opensvr/openlnk with embedded FXB.COM
+        run: |
+          cmake -S cleanroom -B cleanroom/build -DCMAKE_BUILD_TYPE=Release -DOPENLNK_FXB_COM="${GITHUB_WORKSPACE}/dos16/FXB.COM"
+          cmake --build cleanroom/build
+
+      - name: Verify FXB.COM is embedded
+        run: |
+          python3 -c 'import sys; fxb = open(sys.argv[1], "rb").read(); assert fxb in open(sys.argv[2], "rb").read(), "FXB.COM bytes not embedded in opensvr"; print(f"Verified embedded FXB.COM ({len(fxb)} B)")' \
+            dos16/FXB.COM cleanroom/build/opensvr
+          ./cleanroom/build/opensvr --help > help.txt
+          grep -F "FXB.COM (embedded)" help.txt
+
+      - name: Run tests and native E2E suite
+        run: |
+          ctest --test-dir cleanroom/build --output-on-failure
+          python3 tests/e2e/test_native_e2e.py --build-dir cleanroom/build
+
   kaitai-and-vectors:
     name: Kaitai Struct & Differential Test Vectors
     runs-on: ubuntu-latest
@@ -337,6 +371,7 @@ jobs:
       - cleanroom-isolation
       - c99-native-build
       - dos-16bit-watcom
+      - desktop-embedded-fxb
       - kaitai-and-vectors
       - python-tooling-tests
       - esp32-idf-build

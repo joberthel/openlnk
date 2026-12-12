@@ -176,9 +176,18 @@ jobs:
           path: dist/openlnk-*.zip
           if-no-files-found: error
 
+      # Internal hand-off to build-desktop (embedded into opensvr). Not named
+      # release-*, so publish-release does not attach it to the GitHub Release.
+      - name: Upload FXB.COM for desktop builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: fxb-com
+          path: cleanroom/dos/build/FXB.COM
+          if-no-files-found: error
+
   build-desktop:
     name: Build Desktop (${{ matrix.target }})
-    needs: release-please
+    needs: [release-please, build-dos16]
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ${{ matrix.os }}
     permissions:
@@ -204,15 +213,22 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
 
+      - name: Download FXB.COM from the DOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: fxb-com
+          path: fxb
+
       - name: Configure CMake
         shell: bash
         run: |
+          FXB="-DOPENLNK_FXB_COM=${GITHUB_WORKSPACE}/fxb/FXB.COM"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cmake -S cleanroom -B cleanroom/build
+            cmake -S cleanroom -B cleanroom/build "$FXB"
           elif [ "${{ matrix.target }}" = "macos-universal" ]; then
-            cmake -S cleanroom -B cleanroom/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+            cmake -S cleanroom -B cleanroom/build "$FXB" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
           else
-            cmake -S cleanroom -B cleanroom/build -DCMAKE_BUILD_TYPE=Release
+            cmake -S cleanroom -B cleanroom/build "$FXB" -DCMAKE_BUILD_TYPE=Release
           fi
 
       - name: Build libopenlnk & desktop CLIs
@@ -253,6 +269,9 @@ jobs:
           ver_cli="$("$OPENLNK" --version)"
           echo "$ver_cli"
           printf '%s\n' "$ver_cli" | grep -Fq "openlnk ${RELEASE_VERSION} "
+          if [ "${{ runner.os }}" = "Windows" ]; then PY=python; else PY=python3; fi
+          "$PY" -c 'import sys; fxb = open(sys.argv[1], "rb").read(); assert fxb in open(sys.argv[2], "rb").read(), "FXB.COM bytes not embedded in opensvr"; print(f"Verified embedded FXB.COM ({len(fxb)} B) in {sys.argv[2]}")' \
+            fxb/FXB.COM "$OPENSVR"
 
       - name: Package Unix archive
         if: ${{ matrix.archive == 'tar.gz' }}

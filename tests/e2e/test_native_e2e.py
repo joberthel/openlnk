@@ -371,7 +371,8 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
     """Test E: --rcopy E2E against Python Mock DOS Peer."""
     print("[Test E] --rcopy E2E against Mock DOS Peer...")
     rcopy_pipe = tmp_path / "rcopy_pipe"
-    fake_fxb = tmp_path / "fake_fxb.com"
+    # Named FXB.COM so builds with an embedded receiver treat it as the explicit override.
+    fake_fxb = tmp_path / "FXB.COM"
     rcopy_src = tmp_path / "RCOPYTST.TXT"
 
     # 256-byte fake FXB.COM with NO 0x1A (Ctrl-Z) bytes
