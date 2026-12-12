@@ -246,6 +246,29 @@ static void vfat_warn_collision(const char *host_path) {
             host_path);
 }
 
+/* Bounded warning (16 distinct paths, then one notice) for a DOS file that could not be written to the host. */
+static void vfat_warn_write_failed(const char *host_path) {
+    static char seen[16][VFAT_MAX_PATH];
+    static unsigned int seen_count = 0U;
+    static bool suppressed_notice = false;
+    unsigned int i;
+    for (i = 0U; i < seen_count; ++i) {
+        if (strcmp(seen[i], host_path) == 0) {
+            return;
+        }
+    }
+    if (seen_count >= 16U) {
+        if (!suppressed_notice) {
+            suppressed_notice = true;
+            fprintf(stderr, "opensvr: further host write failure warnings suppressed\n");
+        }
+        return;
+    }
+    snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
+    seen_count += 1U;
+    fprintf(stderr, "opensvr: could not write DOS file to host path '%s'\n", host_path);
+}
+
 static FILE *vfat_open_new_tmp(const char *tmp_path) {
 #if defined(_WIN32)
     int kind = vfat_host_kind(tmp_path);
@@ -513,6 +536,137 @@ static void vfat_make_unique_83(
             return;
         }
     }
+}
+
+static bool vfat_ieq_n(const char *a, const char *b, size_t n) {
+    size_t i;
+    for (i = 0U; i < n; ++i) {
+        if (toupper((unsigned char)a[i]) != (int)(unsigned char)b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* DOS 8.3 names carry raw OEM bytes. They are mapped to a host name only if they are
+ * portable: no control characters, no `" * / : < > ? \\ |`, no leading '.', no Windows
+ * device base name (CON, PRN, AUX, NUL, COM1-9, LPT1-9). Bytes >= 0x80 are read as
+ * CP437 (US default) and stored as UTF-8 on POSIX hosts; Windows hosts use ANSI APIs, so
+ * such names are skipped there. DOS names are assumed to be CP437 (other
+ * code pages map the high bytes differently). Host names with non-ASCII characters are not mapped back
+ * to OEM bytes: after a rebuild DOS sees an ASCII ~N name (stable, host file untouched). */
+#if !defined(_WIN32)
+static const uint16_t vfat_cp437_high[128] = {
+    0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7,
+    0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+    0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9,
+    0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+    0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA,
+    0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+    0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+    0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+    0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+    0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+    0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+    0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+};
+#endif
+
+static bool vfat_is_device_name(const char *name) {
+    static const char *const fixed[] = {"CON", "PRN", "AUX", "NUL"};
+    size_t n = 0U;
+    size_t i;
+    while ((name[n] != '\0') && (name[n] != '.')) {
+        n += 1U;
+    }
+    for (i = 0U; i < 4U; ++i) {
+        if ((n == 3U) && (vfat_ieq_n(name, fixed[i], 3U))) {
+            return true;
+        }
+    }
+    if ((n == 4U) && (name[3] >= '1') && (name[3] <= '9') &&
+        (vfat_ieq_n(name, "COM", 3U) || vfat_ieq_n(name, "LPT", 3U))) {
+        return true;
+    }
+    return false;
+}
+
+/* Convert a formatted 8.3 name to a host file name; false if it must not be synced. */
+static bool vfat_dos_to_host_name(const char *dos, char *out, size_t cap) {
+    size_t pos = 0U;
+    const unsigned char *p;
+    if ((dos[0] == '.') || vfat_is_device_name(dos)) {
+        return false;
+    }
+    for (p = (const unsigned char *)dos; *p != '\0'; ++p) {
+        unsigned char c = *p;
+        if ((c < 0x20U) || (c == 0x7FU) || (strchr("\"*/:<>?\\|", (int)c) != NULL)) {
+            return false;
+        }
+        if (c < 0x80U) {
+            if (pos + 1U >= cap) {
+                return false;
+            }
+            out[pos++] = (char)c;
+        } else {
+#if defined(_WIN32)
+            return false;
+#else
+            uint16_t u = vfat_cp437_high[c - 0x80U];
+            if (u < 0x800U) {
+                if (pos + 2U >= cap) {
+                    return false;
+                }
+                out[pos++] = (char)(0xC0U | (u >> 6U));
+                out[pos++] = (char)(0x80U | (u & 0x3FU));
+            } else {
+                if (pos + 3U >= cap) {
+                    return false;
+                }
+                out[pos++] = (char)(0xE0U | (u >> 12U));
+                out[pos++] = (char)(0x80U | ((u >> 6U) & 0x3FU));
+                out[pos++] = (char)(0x80U | (u & 0x3FU));
+            }
+#endif
+        }
+    }
+    out[pos] = '\0';
+    return pos > 0U;
+}
+
+/* Bounded warning (like vfat_warn_collision) for a DOS name that is not synced. */
+static void vfat_warn_bad_name(const char *dos) {
+    static char seen[16][16];
+    static unsigned int seen_count = 0U;
+    static bool suppressed_notice = false;
+    char shown[16];
+    unsigned int i;
+    size_t k;
+    for (k = 0U; (k < 15U) && (dos[k] != '\0'); ++k) {
+        unsigned char c = (unsigned char)dos[k];
+        shown[k] = ((c >= 0x20U) && (c < 0x7FU)) ? (char)c : '?';
+    }
+    shown[k] = '\0';
+    for (i = 0U; i < seen_count; ++i) {
+        if (strcmp(seen[i], shown) == 0) {
+            return;
+        }
+    }
+    if (seen_count >= 16U) {
+        if (!suppressed_notice) {
+            suppressed_notice = true;
+            fprintf(stderr, "opensvr: further unsupported DOS name warnings suppressed\n");
+        }
+        return;
+    }
+    memcpy(seen[seen_count], shown, k + 1U);
+    seen_count += 1U;
+    fprintf(stderr, "opensvr: DOS entry '%s' not synced: name is not portable to the host "
+                    "(reserved, special or non-ASCII character)\n", shown);
 }
 
 static bool vfat_safe_dos_component(const char *comp) {
@@ -1365,6 +1519,26 @@ static void vfat_mark_subtree_seen(vfat_dir_drive_t *drv, const char *dos_rel) {
     }
 }
 
+/* DOS entry that cannot be synced (rejected name or occupied host path). If it is a rename
+ * of a tracked entry (same first cluster), keep the old host file/subtree alive instead of
+ * letting the deletion pass remove it, and force a rebuild from the host (host wins, DOS sees
+ * the original name again). Zero-length files (cluster 0) cannot be matched this way. */
+static void vfat_keep_renamed_source(vfat_dir_drive_t *drv, uint16_t fclus) {
+    size_t i;
+    drv->sync_collision = true;
+    if (fclus < 2U) {
+        return;
+    }
+    for (i = 0U; i < drv->tracked_count; ++i) {
+        if (drv->tracked[i].first_cluster == fclus) {
+            char path[VFAT_MAX_PATH];
+            vfat_copy_str(path, sizeof(path), drv->tracked[i].dos_path);
+            vfat_mark_subtree_seen(drv, path);
+            return;
+        }
+    }
+}
+
 static void vfat_sync_walk_dir(
     vfat_dir_drive_t *drv,
     uint16_t dir_cluster, /* 0 = root */
@@ -1410,6 +1584,7 @@ static void vfat_sync_walk_dir(
             const uint8_t *ent = &buf[off];
             uint8_t attr = ent[11];
             char dos_comp[16];
+            char host_comp[64];
             char dos_rel[VFAT_MAX_PATH];
             char host_child[VFAT_MAX_PATH];
             uint16_t fclus;
@@ -1439,9 +1614,15 @@ static void vfat_sync_walk_dir(
             tn = vfat_find_tracked(drv, dos_rel);
 
             if (tn != NULL) {
+                /* Already tracked (host-created, e.g. CON.TXT): keep syncing it, never drop it. */
                 vfat_copy_str(host_child, sizeof(host_child), tn->host_path);
             } else {
-                if (!vfat_join_path(host_child, sizeof(host_child), host_dir, dos_comp)) {
+                if (!vfat_dos_to_host_name(dos_comp, host_comp, sizeof(host_comp))) {
+                    vfat_warn_bad_name(dos_comp);
+                    vfat_keep_renamed_source(drv, fclus);
+                    continue;
+                }
+                if (!vfat_join_path(host_child, sizeof(host_child), host_dir, host_comp)) {
                     continue;
                 }
             }
@@ -1466,7 +1647,7 @@ static void vfat_sync_walk_dir(
                     }
                     if (kind != VFAT_HOST_DIR) {
                         vfat_warn_collision(host_child);
-                        drv->sync_collision = true;
+                        vfat_keep_renamed_source(drv, fclus);
                         continue;
                     }
                     tn = vfat_add_tracked(drv, dos_rel, host_child, true, fclus, 0UL, drv->write_gen);
@@ -1490,11 +1671,13 @@ static void vfat_sync_walk_dir(
                     /* An untracked host entry of the same name is never overwritten. */
                     if (vfat_host_kind(host_child) != VFAT_HOST_NONE) {
                         vfat_warn_collision(host_child);
-                        drv->sync_collision = true;
+                        vfat_keep_renamed_source(drv, fclus);
                         continue;
                     }
                     if (vfat_write_chain_to_host_file(drv, fclus, fsize, host_child)) {
                         (void)vfat_add_tracked(drv, dos_rel, host_child, false, fclus, fsize, max_gen);
+                    } else {
+                        vfat_warn_write_failed(host_child);
                     }
                 } else {
                     bool changed = (tn->file_size != fsize) ||
@@ -1506,6 +1689,8 @@ static void vfat_sync_walk_dir(
                             tn->file_size = fsize;
                             tn->first_cluster = fclus;
                             tn->synced_gen = max_gen;
+                        } else {
+                            vfat_warn_write_failed(tn->host_path);
                         }
                     }
                 }

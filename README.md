@@ -164,7 +164,7 @@ opensvr.exe --port COM3 --dir C:\dos_share
 
 Advanced options (`--pipe`, `--burst`, `--pace-us`) are described in `opensvr --help`.
 
-**Limits of `--dir` shares:** the folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond that are not visible to DOS, and the FAT16 root directory holds 511 entries (subfolders can have any number). `opensvr` prints a warning when something is left out. File names are mapped to 8.3 names (long names get unique `NAME~1.EXT`-style names).
+**Limits of `--dir` shares:** the folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond that are not visible to DOS, and the FAT16 root directory holds 511 entries (subfolders can have any number). `opensvr` prints a warning when something is left out. File names are mapped to 8.3 names (long names get unique `NAME~1.EXT`-style names). DOS-created names with characters above 0x7F are assumed to be CP437 and stored as UTF-8 on the host (skipped on Windows hosts); names with special characters (`: * ? " < > |`, control characters, leading `.`) or reserved device names (`CON`, `NUL`, `COM1`, ...) are not synced.
 
 ### Copy OpenLNK onto a bare DOS PC (`--rcopy`)
 

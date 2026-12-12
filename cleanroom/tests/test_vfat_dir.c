@@ -369,6 +369,141 @@ static bool host_exists(const char *dir, const char *name) {
     return (stat(path, &st) == 0);
 }
 
+/* F15: DOS-created names are transcoded (CP437 -> UTF-8) or skipped when not portable. */
+static void test_dos_name_mapping(void) {
+    static const char *const bad[] = {
+        "A:B     TXT", "A*B     TXT", "A\x01" "B     TXT", ".SSH       ", "A?B     TXT",
+        "CON     TXT", "COM1       ", "LPT9    TXT", "NUL        ", "A|B     TXT",
+        "A\x7F" "B     TXT"
+    };
+    static const char umlaut[] = "\xC3\x84RGER.TXT";
+    char base[512];
+    char share[600];
+    char buf[64];
+    size_t i;
+    vfat_dir_drive_t *drv;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+
+    for (i = 0U; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        drv = vfat_dir_open(share, false, "TESTVOL");
+        EXPECT_TRUE(drv != NULL);
+        if (drv != NULL) {
+            dos_create_root_file(drv, bad[i], NULL, NULL);
+            vfat_dir_close(drv);
+        }
+        EXPECT_EQ_U32(count_dir_entries(share), 0U);
+    }
+
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        dos_create_root_file(drv, "!#$%&'()-@^", NULL, NULL);
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(read_host_file(share, "!#$%&'().-@^", buf, sizeof(buf)));
+    EXPECT_TRUE(strcmp(buf, "PWNED") == 0);
+    remove_host_file(share, "!#$%&'().-@^");
+
+    /* CP437 0x8E is A-umlaut; it must reach the host as UTF-8 and survive a rebuild. */
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        dos_create_root_file(drv, "\x8E" "RGER   TXT", NULL, NULL);
+        EXPECT_TRUE(read_host_file(share, umlaut, buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "PWNED") == 0);
+        EXPECT_TRUE(write_host_file(share, "OTHER.TXT", "X"));
+        expect_media_changed(drv); /* rebuild: host name now seen by DOS as ASCII ~N */
+        EXPECT_TRUE(host_exists(share, umlaut));
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(read_host_file(share, umlaut, buf, sizeof(buf)));
+    EXPECT_TRUE(strcmp(buf, "PWNED") == 0);
+    EXPECT_EQ_U32(count_dir_entries(share), 2U);
+
+    remove_host_file(share, umlaut);
+    remove_host_file(share, "OTHER.TXT");
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
+
+/* DOS renames the root entry from83 to to83 (raw directory sector edit). */
+static void dos_rename_root_entry(vfat_dir_drive_t *drv, const char *from83, const char *to83) {
+    olnk_drive_info_t info;
+    uint8_t sec[512];
+    uint16_t xfer = 0U;
+    uint32_t root;
+    size_t off;
+    bool found = false;
+
+    memset(&info, 0, sizeof(info));
+    EXPECT_EQ_U32(vfat_dir_get_info(drv, &info), OLNK_DOS_STATUS_DONE);
+    root = info.bpb.reserved_sectors + 2UL * info.bpb.sectors_per_fat;
+    EXPECT_EQ_U32(vfat_dir_read_sectors(drv, root, 1U, sec, &xfer), OLNK_DOS_STATUS_DONE);
+    for (off = 0U; off < 512U; off += 32U) {
+        if (memcmp(&sec[off], from83, 11U) == 0) {
+            memcpy(&sec[off], to83, 11U);
+            found = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found);
+    EXPECT_EQ_U32(vfat_dir_write_sectors(drv, root, 1U, sec, &xfer, false), OLNK_DOS_STATUS_DONE);
+}
+
+/* A DOS rename of a tracked entry to a rejected or occupied name must not delete the host source. */
+static void test_rename_keeps_source(void) {
+    char base[512];
+    char share[600];
+    char sub[700];
+    char buf[64];
+    vfat_dir_drive_t *drv;
+
+    if (!create_temp_dir(base, sizeof(base))) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    snprintf(share, sizeof(share), "%s/share", base);
+    snprintf(sub, sizeof(sub), "%s/SUB", share);
+    EXPECT_TRUE(mkdir(share, 0755) == 0);
+    EXPECT_TRUE(mkdir(sub, 0755) == 0);
+    EXPECT_TRUE(write_host_file(share, "GOOD.TXT", "GOODDATA"));
+    EXPECT_TRUE(write_host_file(sub, "IN.TXT", "INSIDE"));
+
+    drv = vfat_dir_open(share, false, "TESTVOL");
+    EXPECT_TRUE(drv != NULL);
+    if (drv != NULL) {
+        dos_rename_root_entry(drv, "GOOD    TXT", "CON     TXT");
+        EXPECT_TRUE(read_host_file(share, "GOOD.TXT", buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "GOODDATA") == 0);
+        dos_rename_root_entry(drv, "SUB        ", "A:B        ");
+        EXPECT_TRUE(read_host_file(sub, "IN.TXT", buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "INSIDE") == 0);
+        /* Collision variant: rename onto a name taken by an untracked host file. */
+        EXPECT_TRUE(write_host_file(share, "OCC.TXT", "HOST"));
+        dos_rename_root_entry(drv, "CON     TXT", "OCC     TXT");
+        EXPECT_TRUE(read_host_file(share, "GOOD.TXT", buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "GOODDATA") == 0);
+        EXPECT_TRUE(read_host_file(share, "OCC.TXT", buf, sizeof(buf)));
+        EXPECT_TRUE(strcmp(buf, "HOST") == 0);
+        vfat_dir_close(drv);
+    }
+    EXPECT_TRUE(host_exists(share, "GOOD.TXT"));
+    EXPECT_TRUE(host_exists(sub, "IN.TXT"));
+
+    remove_host_file(share, "GOOD.TXT");
+    remove_host_file(share, "OCC.TXT");
+    remove_host_file(sub, "IN.TXT");
+    (void)rmdir(sub);
+    (void)rmdir(share);
+    remove_temp_dir(base);
+}
+
 /* F8: a subdirectory whose start cluster is transiently invalid must not lose its host files. */
 static void test_subdir_in_flight(void) {
     char base[512];
@@ -758,6 +893,8 @@ int main(void) {
     test_large_subdir();
     test_root_overflow();
     test_oversize_files();
+    test_dos_name_mapping();
+    test_rename_keeps_source();
 #endif
 
     remove_host_file(dir_path, "ADDED.TXT");
