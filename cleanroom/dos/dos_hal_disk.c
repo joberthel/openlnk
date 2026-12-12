@@ -157,6 +157,20 @@ static uint16_t watcom_ioctl_remote(uint16_t drive_1based);
     value [dx]                    \
     modify [ax dx];
 
+/* INT 21h AH=52h List of Lists, word at +10h: maximum bytes per sector of
+ * any block device in the system (DOS 3.1+). Never touches the disk (AH=32h
+ * would trigger a media check / INT 24h on an empty floppy) and DOS sizes its
+ * sector buffers from it, so it bounds every drive's native sector size.
+ * The drive parameter (DX) is unused; kept for the hw_sector_size() signature. */
+static uint16_t watcom_dos_sector_size(uint16_t drive_1based);
+#pragma aux watcom_dos_sector_size = \
+    "mov ah, 52h"                    \
+    "int 21h"                        \
+    "mov ax, es:[bx+10h]"            \
+    parm [dx]                        \
+    value [ax]                       \
+    modify [bx es];
+
 /* INT 21h AX=440Eh: active letter (1-based) of the device, 0 = only one */
 static uint8_t watcom_ioctl_logical_map(uint16_t drive_1based);
 #pragma aux watcom_ioctl_logical_map = \
@@ -169,6 +183,18 @@ static uint8_t watcom_ioctl_logical_map(uint16_t drive_1based);
     value [al]                         \
     modify [ax];
 #endif /* __WATCOMC__ && __DOS__ */
+
+static uint16_t hw_sector_size(olnk_dos_disk_set_t *set, uint8_t drive) {
+    if (set->hooks.sector_size != NULL) {
+        return set->hooks.sector_size(drive, set->hooks.ctx);
+    }
+#if defined(__WATCOMC__) && defined(__DOS__)
+    return watcom_dos_sector_size((uint16_t)drive + 1U);
+#else
+    (void)drive;
+    return (uint16_t)OLNK_SECTOR_SIZE;
+#endif
+}
 
 static uint8_t hw_drive_query(olnk_dos_disk_set_t *set, uint8_t drive) {
     if (set->hooks.drive_query != NULL) {
@@ -301,7 +327,7 @@ static bool fill_drive_info_from_bpb(const olnk_dos_bpb_t *in_bpb, olnk_drive_in
     uint32_t data_sec;
     uint32_t clusters;
 
-    if ((bpb.bytes_per_sector < 128U) || (bpb.bytes_per_sector > 4096U) ||
+    if ((bpb.bytes_per_sector < 128U) || (bpb.bytes_per_sector > OLNK_DOS_MAX_NATIVE_SECTOR) ||
         (!is_pow2_u16(bpb.bytes_per_sector)) || (!is_pow2_u8(bpb.sectors_per_cluster)) ||
         (bpb.reserved_sectors == 0U) || (bpb.num_fats == 0U) || (bpb.num_fats > 2U) ||
         (bpb.root_entries == 0U) || (bpb.sectors_per_fat == 0U) ||
@@ -366,7 +392,12 @@ static bool parse_relaxed_dos_vbr(const uint8_t *vbr, olnk_drive_info_t *out) {
 }
 
 static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
-    uint16_t st = hw_abs_read(set, unit, 0UL, 1U, set->vbr_scratch);
+    uint16_t ssz = hw_sector_size(set, unit);
+    /* A native sector larger than vbr_scratch must never be read with INT 25h
+     * (DOS would overrun the buffer); unknown size (0) is treated the same.
+     * Such drives are described by the IOCTL BPB below, or marked unknown. */
+    bool can_read = (ssz != 0U) && (ssz <= (uint16_t)sizeof(set->vbr_scratch));
+    uint16_t st = can_read ? hw_abs_read(set, unit, 0UL, 1U, set->vbr_scratch) : 0U;
     bool parsed = false;
 
     if ((st & OLNK_DOS_STATUS_ERROR) != 0U) {
@@ -377,7 +408,7 @@ static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
         return st;
     }
 
-    if (olnk_fat_parse_vbr(set->vbr_scratch, &set->info[unit])) {
+    if (can_read && olnk_fat_parse_vbr(set->vbr_scratch, &set->info[unit])) {
         parsed = true;
     }
 #if defined(__WATCOMC__) && defined(__DOS__)
@@ -408,7 +439,7 @@ static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
         }
     }
 #endif
-    if (!parsed) {
+    if (!parsed && can_read) {
         parsed = parse_relaxed_dos_vbr(set->vbr_scratch, &set->info[unit]);
     }
 

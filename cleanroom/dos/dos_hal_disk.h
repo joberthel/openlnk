@@ -26,12 +26,20 @@ extern "C" {
 #define OLNK_DOS_DRIVE_ALIAS      0x10U  /* inactive letter of a shared device,
                                             e.g. B: with one floppy (440Eh) */
 
+/* Largest bytes-per-sector the VBR/BPB parsers accept */
+#define OLNK_DOS_MAX_NATIVE_SECTOR 4096U
+
 /* Injectable raw INT 25h/26h (and drive query) hooks for host unit testing */
 typedef struct {
     uint16_t (*abs_read)(uint8_t drive, uint32_t start_lba, uint16_t count, uint8_t *buf, void *ctx);
     uint16_t (*abs_write)(uint8_t drive, uint32_t start_lba, uint16_t count, const uint8_t *buf, void *ctx);
     /* Returns OLNK_DOS_DRIVE_* flags for 0-based `drive`; NULL = real INT 21h */
     uint8_t (*drive_query)(uint8_t drive, void *ctx);
+    /* Upper bound of native bytes per sector for 0-based `drive` (0 = unknown).
+     * NULL = real DOS: system maximum from the List of Lists (INT 21h AH=52h,
+     * +10h, DOS 3.1+), 512 on host builds. <= 512: INT 25h is used; otherwise
+     * the raw read is skipped and the IOCTL BPB path is used. */
+    uint16_t (*sector_size)(uint8_t drive, void *ctx);
     void *ctx;
 } olnk_dos_disk_hooks_t;
 
@@ -40,8 +48,11 @@ typedef struct {
     olnk_drive_info_t info[OLNK_MAX_DRIVES];
     uint8_t drive_count;
     bool read_only;
-    uint8_t vbr_scratch[OLNK_SECTOR_SIZE];
     olnk_dos_disk_hooks_t hooks;
+    /* INT 25h writes one NATIVE sector here. probe_unit_vbr() only reads when
+     * the drive's sector size fits; keep it the LAST member (defense in depth
+     * against overruns reaching hooks/info). */
+    uint8_t vbr_scratch[OLNK_SECTOR_SIZE];
 } olnk_dos_disk_set_t;
 
 /**

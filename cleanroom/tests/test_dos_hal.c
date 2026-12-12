@@ -1418,7 +1418,88 @@ static void test_dos_disk_add_all_local(void) {
     CHECK(!set.info[0].ready, "removable A: is not probed at start-up");
 }
 
+/* F4: INT 25h writes one NATIVE sector; for drives with more than 512 B/sector
+ * the raw read must be skipped (canary behind the set must stay intact). */
+typedef struct {
+    uint16_t sector_size;
+    uint32_t reads;
+    uint8_t vbr[OLNK_DOS_MAX_NATIVE_SECTOR];
+} sim_big_sector_t;
+
+static uint16_t mock_big_sector_size(uint8_t drive, void *ctx) {
+    (void)drive;
+    return ((sim_big_sector_t *)ctx)->sector_size;
+}
+
+static uint16_t mock_big_sector_read(
+    uint8_t drive, uint32_t start_lba, uint16_t count, uint8_t *buf, void *ctx
+) {
+    sim_big_sector_t *d = (sim_big_sector_t *)ctx;
+    (void)drive;
+    (void)start_lba;
+    (void)count;
+    d->reads += 1UL;
+    memcpy(buf, d->vbr, d->sector_size); /* what DOS would do */
+    return OLNK_DOS_STATUS_DONE;
+}
+
+static void test_dos_disk_big_native_sector(void) {
+    static struct {
+        olnk_dos_disk_set_t set;
+        uint8_t canary[OLNK_DOS_MAX_NATIVE_SECTOR];
+    } w;
+    static sim_big_sector_t d;
+    olnk_dos_disk_hooks_t hooks;
+    static const uint16_t sizes[4] = { 512U, 1024U, 2048U, 4096U };
+    unsigned i;
+    size_t k;
+    bool canary_ok;
+
+    for (i = 0U; i < 4U; i++) {
+        memset(&d, 0, sizeof(d));
+        d.sector_size = sizes[i];
+        build_fat16_vbr(d.vbr, 1024U, 0x1234ABCDUL, "BIGSECTOR  ");
+        olnk_write_u16_le(&d.vbr[11], sizes[i]);
+        d.vbr[sizes[i] - 2U] = 0x55U;
+        d.vbr[sizes[i] - 1U] = 0xAAU;
+        memset(&w, 0, sizeof(w));
+        memset(w.canary, 0xA5, sizeof(w.canary));
+        memset(&hooks, 0, sizeof(hooks));
+        hooks.abs_read = mock_big_sector_read;
+        hooks.sector_size = mock_big_sector_size;
+        hooks.ctx = &d;
+        olnk_dos_disk_init(&w.set, false, &hooks);
+        (void)olnk_dos_disk_add_unit(&w.set, 2U);
+        canary_ok = true;
+        for (k = 0U; k < sizeof(w.canary); k++) {
+            if (w.canary[k] != 0xA5U) {
+                canary_ok = false;
+            }
+        }
+        CHECK(canary_ok, "native sector read does not overflow vbr_scratch");
+        CHECK(w.set.hooks.abs_read == mock_big_sector_read, "hooks intact after probe");
+        CHECK(w.set.info[2].present, "drive present");
+        if (sizes[i] == 512U) {
+            CHECK((d.reads > 0UL) && w.set.info[2].ready, "512 B/sector probed via INT 25h");
+        } else {
+            CHECK(d.reads == 0UL, "no INT 25h read for > 512 B/sector drive");
+            CHECK(!w.set.info[2].ready, "big-sector drive without IOCTL BPB not ready");
+        }
+    }
+
+    /* unknown sector size (0): conservative, no raw read */
+    memset(&d, 0, sizeof(d));
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.abs_read = mock_big_sector_read;
+    hooks.sector_size = mock_big_sector_size;
+    hooks.ctx = &d;
+    olnk_dos_disk_init(&w.set, false, &hooks);
+    (void)olnk_dos_disk_add_unit(&w.set, 2U);
+    CHECK((d.reads == 0UL) && !w.set.info[2].ready, "unknown sector size: no raw read, not ready");
+}
+
 int main(void) {
+    test_dos_disk_big_native_sector();
     test_dos_disk_add_all_local();
     test_uart_register_programming_and_fifo_detect();
     test_dos_disk_hal_int25_26();
