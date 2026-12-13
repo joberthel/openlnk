@@ -28,18 +28,33 @@ typedef struct {
 static const help_entry_t k_commands[] = {
     { "info", NULL, SCOPE_BOTH,
       "Show the connection and the drives of the DOS PC",
-      "openlnk [options] info", NULL,
-      "Shows the connection speed and the drives that the DOS PC shares.\n"
-      "This is what openlnk does when no command is given.\n",
+      "openlnk [options] info [--free]", "info [--free]",
+      "Shows the connection and the drives that the DOS PC shares, with size,\n"
+      "file system and label. The free space of a drive is shown when it can be\n"
+      "read in about 2 seconds; for large drives on a slow link it is left out\n"
+      "unless you give --free. Add -v for technical details (sector and cluster\n"
+      "sizes, media ID, serial number, protocol version).\n"
+      "This is what openlnk does when no command is given.\n"
+      "\n"
+      "Options:\n"
+      "  --free             Always show the free space (can take 10 s or more)\n",
       "  " PORT_EX " info\n",
       "  info\n" },
 
     { "ls", "dir", SCOPE_BOTH,
       "List the files in a folder (also: dir)",
-      "openlnk [options] ls [folder]", "ls [folder]",
+      "openlnk [options] ls [-l] [folder]", "ls [-l] [folder]",
       "Lists the files and folders in a folder of the DOS PC. Without a folder,\n"
       "the root of the selected drive is listed (in the shell: the current\n"
-      "folder). A drive letter may be part of the path; both / and \\ work.\n",
+      "folder). A drive letter may be part of the path; both / and \\ work.\n"
+      "\n"
+      "Folders come first, then files, each sorted by name. Sizes are shown in\n"
+      "KB and MB; the date and time are the ones stored on the DOS PC. The\n"
+      "entries '.' and '..' are not listed. With -v, a column shows which files\n"
+      "are read-only (R), hidden (H) or system files (S).\n"
+      "\n"
+      "Options:\n"
+      "  -l, --bytes        Show exact sizes in bytes\n",
       "  " PORT_EX " ls\n"
       "  " PORT_EX " ls C:/GAMES\n"
       "  " PORT_EX " --unit D ls\n",
@@ -256,6 +271,8 @@ void client_help_print_full(FILE *out) {
           "                       (XT / 8250 serial chip)\n"
           "  -o, --out <file>     Local file (get, dump)\n"
           "  -f, --force          Overwrite an existing file (get, put)\n"
+          "  -l, --bytes          Exact sizes in bytes (ls)\n"
+          "  --free               Always show the free space (info)\n"
           "  --in <file>          Input file (write-sector)\n"
           "  --lba <sector>       First sector (write-sector)\n"
           "  --start <sector>     First sector (dump)\n"

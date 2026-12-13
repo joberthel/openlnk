@@ -206,8 +206,8 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 
 | Command | Description |
 | :--- | :--- |
-| `info` | Show speed, DOS version and the remote drives (default) |
-| `ls [folder]` | List files (also `dir`) |
+| `info [--free]` | Show the connection and the remote drives with size, label and free space (default) |
+| `ls [-l] [folder]` | List files (also `dir`); `-l` shows exact sizes in bytes |
 | `cat <file>` | Print a file to the terminal |
 | `get [-f] <file> [<local>]` | Download a file (into the current folder, or to `<local>`) |
 | `put [-f] <local> [<remote>]` | Upload a file (to the root folder, or to `<remote>`) |
@@ -217,6 +217,34 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `write-sector --lba <n> --in <file>` | Write raw sectors (for experts) |
 | `shell` | Interactive session; the connection stays open while you're idle |
 | `help [command]` | Show help for a command (same as `<command> --help`) |
+
+### Listing files and drives
+
+`ls` (or `dir`) prints one line per entry: name, size and the date and time stored on the DOS PC. Folders come first, then files, each sorted by name; `.` and `..` are not shown (also in the shell). Sizes are in KB/MB; `-l` (or `--bytes`) gives exact bytes, `-v` adds a column with `R` (read-only), `H` (hidden) and `S` (system) for files that have those flags. The first line is the folder and the volume label; the last line is the total.
+
+```text
+$ openlnk --port /dev/ttyUSB0 ls C:/GAMES
+C:\GAMES  (label MYSHARE)
+
+  DOOM          <DIR>  1994-03-02 18:10
+  SAVES         <DIR>  1994-03-02 18:12
+  README.TXT   1.2 KB  1994-03-02 18:10
+  SETUP.EXE   48.0 KB  1994-03-02 18:09
+
+2 files (49.2 KB), 2 folders
+```
+
+`info` shows the connection and the drives, in the drive letters of the DOS PC:
+
+```text
+$ openlnk --port /dev/ttyUSB0 info
+Connected to the DOS PC on /dev/ttyUSB0 at 115200 baud
+Drives:
+  C:  32.0 MB  FAT16  label MYSHARE  (12.3 MB free)
+  D:  not ready
+```
+
+`info -v` adds a "Details" block (sector and cluster sizes, FAT layout, media ID, serial number, protocol version). Free space is shown by `info` only. It needs the whole allocation table of each drive (12 KB or less for a floppy, up to 128 KB for a large drive), which takes 1 to 12 seconds at 115200 baud, and `ls` never reads it. `info` reads it only when that takes about 2 seconds or less; otherwise the drive line has no free value and a hint on stderr says so. `info --free` always reads it. A drive that cannot be read is shown as `unreadable (...)` and does not stop `info`.
 
 Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress line on the terminal: a bar, percentage, size, speed and time left. It appears only when the messages go to a terminal and `-q` is not used, so scripts and pipes see no extra output. `cat` and `get <file> -` show it only when their data is redirected, not when it goes to the same screen.
 

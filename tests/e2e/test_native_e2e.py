@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import errno
 import os
+import re
 import select
 import subprocess
 import sys
@@ -721,7 +722,7 @@ def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
         if needle not in res.stdout:
             raise AssertionError(f"openlnk get --help lacks '{needle}':\n{res.stdout}")
     res = run_cli([str(openlnk), "dir", "--help"])
-    if res.returncode != 0 or "ls [folder]" not in res.stdout:
+    if res.returncode != 0 or "ls [-l] [folder]" not in res.stdout:
         raise AssertionError(f"openlnk dir --help (alias of ls): rc={res.returncode}\n{res.stdout}")
     res = run_cli([str(openlnk), "help"])
     if res.returncode != 0 or res.stdout != full:
@@ -1543,6 +1544,170 @@ def test_cli_get_put(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     print("[Test I] PASSED")
 
 
+def test_cli_ls_info(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J: readable ls and info (header/footer, folders first, sizes, -l, empty folder)."""
+    print("[Test J] Readable ls and info...")
+    pipe_prefix = tmp_path / "view_pipe"
+    share_dir = tmp_path / "view_share"
+    create_share_fixture(share_dir)
+    (share_dir / "EMPTY").mkdir()
+    (share_dir / "AFILE.DAT").write_bytes(b"x" * 2048)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir), "--label", "E2ETEST"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        row = re.compile(r"^  (\S+)\s+(<DIR>|[\d.]+(?: [KMG]?B)?)\s+(\d{4}-\d\d-\d\d \d\d:\d\d)$")
+
+        res = run_cli(lnk + ["ls"])
+        require(res.returncode == 0 and res.stderr == "", "ls: stdout only, nothing on stderr", res)
+        lines = res.stdout.splitlines()
+        require(lines[0].startswith("A:\\") and "label E2ETEST" in lines[0], "ls header shows path and label", res)
+        names = []
+        for ln in lines[2:-2]:
+            m = row.match(ln)
+            require(m is not None, f"ls row format: {ln!r}", res)
+            names.append(m.group(1))
+        require(names == ["EMPTY", "SUBDIR", "AFILE.DAT", "HELLO.TXT"], f"folders first, then files by name: {names}", res)
+        require(re.search(r"AFILE\.DAT +2\.0 KB  ", res.stdout) is not None, "human size 2.0 KB", res)
+        require(re.search(r"HELLO\.TXT +37 B  ", res.stdout) is not None, "small size in bytes", res)
+        require(lines[-1] == "2 files (2.0 KB), 2 folders", f"footer: {lines[-1]!r}", res)
+        require("entry(ies)" not in res.stdout and "<DIR>" in res.stdout, "no old-style wording", res)
+        require(not any(l.strip().startswith((".", "..")) for l in lines[2:-2]), "no . or .. entries", res)
+
+        res = run_cli(lnk + ["ls", "-l"])
+        require(res.returncode == 0 and res.stderr == "" and re.search(r"AFILE\.DAT +2048  ", res.stdout) is not None
+                and re.search(r"HELLO\.TXT +37  ", res.stdout) is not None
+                and res.stdout.rstrip().endswith("2 files (2085 bytes), 2 folders"), "ls -l shows exact bytes", res)
+        res = run_cli(lnk + ["--bytes", "dir"])
+        require(res.returncode == 0 and "2048" in res.stdout, "--bytes with dir alias", res)
+
+        res = run_cli(lnk + ["ls", "SUBDIR"])
+        require(res.returncode == 0 and res.stdout.startswith("A:\\SUBDIR") and "NESTED.BIN" in res.stdout
+                and re.search(r"NESTED\.BIN +12\.0 KB  ", res.stdout) is not None
+                and res.stdout.rstrip().endswith("1 file (12.0 KB), 0 folders"), "ls SUBDIR", res)
+
+        res = run_cli(lnk + ["ls", "EMPTY"])
+        require(res.returncode == 0 and res.stderr == "" and res.stdout.splitlines()[0].startswith("A:\\EMPTY")
+                and res.stdout.rstrip().endswith("0 files, 0 folders"), "empty folder", res)
+
+        res = run_cli(lnk + ["-v", "ls"])
+        require(res.returncode == 0 and re.search(r"\bAFILE\.DAT\b", res.stdout) is not None, "-v ls still lists", res)
+
+        res = run_cli(lnk + ["-l", "info"])
+        require(res.returncode == 2 and "only applies to ls" in res.stderr, "-l is for ls only", res)
+
+        # info: short summary without jargon
+        res = run_cli(lnk + ["info"])
+        require(res.returncode == 0 and res.stderr == "", "info: stdout only", res)
+        require("BPB" not in res.stdout and "MID" not in res.stdout and "Details" not in res.stdout, "no jargon by default", res)
+        require(res.stdout.startswith("Connected to the DOS PC on ") and "at 115200 baud" in res.stdout, "info first line", res)
+        require(re.search(r"^  A:  \d+(\.\d+)? MB  FAT16  label E2ETEST  \(\d+(\.\d+)? MB free\)$", res.stdout, re.M) is not None,
+                "info drive line", res)
+
+        res = run_cli(lnk + ["-v", "info"])
+        require(res.returncode == 0 and "\nDetails:\n" in res.stdout and "media ID 0xF8" in res.stdout
+                and "sector size 512 bytes" in res.stdout and "protocol" in res.stdout, "info -v shows details", res)
+
+        # the shell uses the same formatting
+        res = run_cli(lnk + ["shell"], input_text="ls\nls -l SUBDIR\ninfo\nquit\n")
+        require(res.returncode == 0 and "2 files (2.0 KB), 2 folders" in res.stdout
+                and "NESTED.BIN" in res.stdout and "Drives:" in res.stdout and "entry(ies)" not in res.stdout, "shell ls/info", res)
+    finally:
+        stop_server(svr)
+    print("[Test J] PASSED")
+
+
+def make_fat12_floppy(path: Path) -> None:
+    """Write an empty 1.44 MB FAT12 floppy image (no files)."""
+    boot = bytearray(512)
+    boot[0:3] = b"\xeb\x3c\x90"
+    boot[3:11] = b"MSDOS5.0"
+    boot[11:13] = (512).to_bytes(2, "little")
+    boot[13] = 1                                   # sectors per cluster
+    boot[14:16] = (1).to_bytes(2, "little")        # reserved
+    boot[16] = 2                                   # FATs
+    boot[17:19] = (224).to_bytes(2, "little")      # root entries
+    boot[19:21] = (2880).to_bytes(2, "little")     # total sectors
+    boot[21] = 0xF0
+    boot[22:24] = (9).to_bytes(2, "little")        # sectors per FAT
+    boot[24:26] = (18).to_bytes(2, "little")
+    boot[26:28] = (2).to_bytes(2, "little")
+    boot[510:512] = b"\x55\xaa"
+    img = bytearray(2880 * 512)
+    img[0:512] = boot
+    for fat in (1, 10):
+        img[fat * 512:fat * 512 + 3] = b"\xf0\xff\xff"
+    path.write_bytes(bytes(img))
+
+
+def test_cli_info_drives(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test K: info survives a drive that cannot be read, and reads free space only when cheap."""
+    print("[Test K] info with a broken drive, --free and the skip hint...")
+    pipe_prefix = tmp_path / "info_pipe"
+    good = tmp_path / "good.img"
+    broken = tmp_path / "broken.img"
+    make_fat12_floppy(good)
+    make_fat12_floppy(broken)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--drive", f"D:{good}", "--drive", f"E:{broken}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        broken.write_bytes(broken.read_bytes()[:512])  # the FAT is gone: reads fail with a read fault
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        res = run_cli(lnk + ["info"])
+        require(res.returncode == 0 and res.stderr == "", "info with one broken drive: exit 0, quiet stderr", res)
+        require(re.search(r"^  D:  1\.4 MB  FAT12.*\(1\.4 MB free\)$", res.stdout, re.M) is not None, "good drive with free space", res)
+        require(re.search(r"^  E:  1\.4 MB  FAT12(?!.*free).*$", res.stdout, re.M) is not None, "broken drive listed without free space", res)
+
+        # Slow link: the free space is skipped unless asked for.
+        slow = lnk + ["--baud", "1200"]
+        res = run_cli(slow + ["info"])
+        require(res.returncode == 0 and "free)" not in res.stdout and "D:" in res.stdout
+                and "use 'info --free'" in res.stderr, "slow link: no free space, hint on stderr", res)
+        res = run_cli(slow + ["-q", "info"])
+        require(res.returncode == 0 and res.stderr == "", "-q hides the hint", res)
+        res = run_cli(slow + ["info", "--free"])
+        require(res.returncode == 0 and res.stderr == "" and re.search(r"D:.*\(1\.4 MB free\)", res.stdout) is not None,
+                "info --free reads the free space of every drive", res)
+        res = run_cli(lnk + ["ls", "--free"])
+        require(res.returncode == 2 and "only applies to info" in res.stderr, "--free is for info only", res)
+    finally:
+        stop_server(svr)
+    print("[Test K] PASSED")
+
+
+def test_cli_shell_absolute_paths(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test L: in the shell, a path that starts with / or \\ starts at the root, whatever the current folder."""
+    print("[Test L] Shell absolute paths...")
+    pipe_prefix = tmp_path / "abs_pipe"
+    share_dir = tmp_path / "abs_share"
+    create_share_fixture(share_dir)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        script = ("cd SUBDIR\nls /\nls \\\nls A:\\\nls A:/\ncat /HELLO.TXT\nmkdir /TOPD\nls /\nrm /TOPD\n"
+                  "cd /\nls\ncd SUBDIR\ncd \\\nls\nquit\n")
+        res = run_cli(lnk + ["shell"], input_text=script)
+        require(res.returncode == 0, "shell script succeeds", res)
+        require(res.stdout.count("A:\\  (label") == 7 and "A:\\SUBDIR" not in res.stdout, "every ls lists the root", res)
+        require("Native E2E test" in res.stdout and "TOPD" in res.stdout, "cat and mkdir use the root", res)
+        require("NESTED.BIN" not in res.stdout, "SUBDIR content is never listed", res)
+        # rm /TOPD worked: the last listings no longer show it
+        require(res.stdout.rsplit("TOPD", 1)[1].count("HELLO.TXT") >= 2, "rm /TOPD removed the folder", res)
+    finally:
+        stop_server(svr)
+    print("[Test L] PASSED")
+
+
 def run_cli_bytes_in(cmd: list[str], cwd: Path, *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(cmd, capture_output=True, timeout=CMD_TIMEOUT_S, cwd=cwd, input=input_bytes)
 
@@ -1560,6 +1725,9 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_cli_quiet_output(opensvr, openlnk, tmp_path)
         test_cli_progress(opensvr, openlnk, tmp_path)
         test_cli_get_put(opensvr, openlnk, tmp_path)
+        test_cli_ls_info(opensvr, openlnk, tmp_path)
+        test_cli_info_drives(opensvr, openlnk, tmp_path)
+        test_cli_shell_absolute_paths(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:

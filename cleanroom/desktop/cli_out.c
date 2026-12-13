@@ -100,7 +100,16 @@ static const char *label_color(const char *kind) {
     return "\033[2;36m"; /* hint: dim cyan */
 }
 
+static int g_muted = 0;
+
+void cli_set_muted(int muted) {
+    g_muted = muted;
+}
+
 static void cli_vprint(const char *kind, const char *fmt, va_list ap) {
+    if (g_muted) {
+        return;
+    }
     cli_progress_clear_line();
     if (cli_use_color()) {
         fprintf(stderr, "%s: %s%s:\033[0m ", g_prog, label_color(kind), kind);
@@ -138,14 +147,6 @@ void cli_debug(const char *fmt, ...) {
     va_start(ap, fmt);
     cli_vstatus(CLI_DEBUG, fmt, ap);
     va_end(ap);
-}
-
-void cli_format_size(char *out, size_t cap, unsigned long bytes) {
-    if (bytes < 1024UL) {
-        (void)snprintf(out, cap, "%lu byte%s", bytes, (bytes == 1UL) ? "" : "s");
-    } else {
-        cli_progress_format_bytes(out, cap, (uint64_t)bytes); /* same format as the progress line */
-    }
 }
 
 int cli_parse_common_option(int argc, char **argv, int *i) {

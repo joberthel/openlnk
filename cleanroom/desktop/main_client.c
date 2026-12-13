@@ -28,6 +28,7 @@
 #include "cli_progress.h"
 #include "cli_xfer.h"
 #include "client_help.h"
+#include "client_view.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1035,6 +1036,24 @@ static void format_83_name(const uint8_t ent[32], char out[16]) {
     out[pos] = '\0';
 }
 
+/* Name for display: a first byte 0x05 stands for 0xE5, and bytes >= 0x80 (OEM characters)
+ * are shown as '?' so that columns stay aligned. Lookups use the raw bytes. */
+static void format_83_display(const uint8_t ent[32], char out[16]) {
+    size_t i;
+    uint8_t raw[32];
+
+    memcpy(raw, ent, sizeof(raw));
+    if (raw[0] == 0x05U) {
+        raw[0] = 0xE5U;
+    }
+    format_83_name(raw, out);
+    for (i = 0U; out[i] != '\0'; ++i) {
+        if (((unsigned char)out[i] >= 0x80U) || ((unsigned char)out[i] < 0x20U)) {
+            out[i] = '?';
+        }
+    }
+}
+
 static void make_83_pattern(const char *comp, uint8_t pat[11]) {
     size_t i = 0U;
     size_t dst = 0U;
@@ -1065,18 +1084,19 @@ typedef struct {
     char name[16];
 } fat_dirent_t;
 
-static bool scan_dir_entries(
+/* Scans one directory. With match_83 set, looks for that entry (-> out_match).
+ * Without it, every entry except the volume label is appended to `list`. */
+static bool scan_dir_impl(
     olnk_client_t *cli,
     remote_fat_vol_t *vol,
     uint16_t dir_cluster, /* 0 = root directory */
-    const uint8_t *match_83, /* NULL = list all entries */
-    fat_dirent_t *out_match
+    const uint8_t *match_83,
+    fat_dirent_t *out_match,
+    view_list_t *list
 ) {
     static uint8_t sec_buf[CLI_MAX_BPS];
     uint16_t cur_cluster = dir_cluster;
     uint32_t sec_idx = 0UL;
-    uint32_t total_entries = 0UL;
-    uint32_t total_bytes = 0UL;
 
     if (out_match != NULL) {
         memset(out_match, 0, sizeof(*out_match));
@@ -1139,36 +1159,38 @@ static bool scan_dir_entries(
                     }
                     return true;
                 }
-            } else {
-                char name[16];
-                uint16_t dtime = olnk_read_u16_le(&ent[22]);
-                uint16_t ddate = olnk_read_u16_le(&ent[24]);
-                uint32_t fsize = olnk_read_u32_le(&ent[28]);
-                unsigned int yr = 1980U + (unsigned int)((ddate >> 9U) & 0x7FU);
-                unsigned int mo = (unsigned int)((ddate >> 5U) & 0x0FU);
-                unsigned int dy = (unsigned int)(ddate & 0x1FU);
-                unsigned int hr = (unsigned int)((dtime >> 11U) & 0x1FU);
-                unsigned int mn = (unsigned int)((dtime >> 5U) & 0x3FU);
+            } else if (list != NULL) {
+                view_entry_t ve;
 
-                format_83_name(ent, name);
-                if ((attr & 0x10U) != 0U) {
-                    printf("  %-13s <DIR>        %04u-%02u-%02u %02u:%02u\n",
-                           name, yr, mo, dy, hr, mn);
-                } else {
-                    printf("  %-13s %10lu   %04u-%02u-%02u %02u:%02u\n",
-                           name, (unsigned long)fsize, yr, mo, dy, hr, mn);
-                    total_bytes += fsize;
+                memset(&ve, 0, sizeof(ve));
+                format_83_display(ent, ve.name);
+                if ((strcmp(ve.name, ".") == 0) || (strcmp(ve.name, "..") == 0)) {
+                    continue;
                 }
-                total_entries += 1UL;
+                ve.attr = attr;
+                ve.is_dir = ((attr & 0x10U) != 0U);
+                ve.size = ve.is_dir ? 0UL : olnk_read_u32_le(&ent[28]);
+                view_entry_set_dos_time(&ve, olnk_read_u16_le(&ent[24]), olnk_read_u16_le(&ent[22]));
+                if (view_list_add(list, &ve) != 0) {
+                    cli_error("out of memory while listing the folder");
+                    return false;
+                }
             }
         }
     }
 
 done_scan:
-    if (match_83 == NULL) {
-        printf("  %lu entry(ies), %lu bytes\n", (unsigned long)total_entries, (unsigned long)total_bytes);
-    }
     return true;
+}
+
+static bool scan_dir_entries(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    uint16_t dir_cluster,
+    const uint8_t *match_83,
+    fat_dirent_t *out_match
+) {
+    return scan_dir_impl(cli, vol, dir_cluster, match_83, out_match, NULL);
 }
 
 static bool resolve_fat_path(
@@ -1546,22 +1568,105 @@ static bool fat_is_dir_empty(
  * High-Level Client Commands (info, ls, get, cat, put, mkdir, rm, dump, write-sector)
  * ========================================================================= */
 
-static int cmd_info(olnk_client_t *cli) {
-    size_t i;
-    printf("Connected @ %lu bps | server_id=0x%08lX | max_block=%u | DOS %u.%02u (server proto %u.%u)\n",
-           (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx),
-           (unsigned long)cli->link.server_id,
-           (unsigned int)cli->link.max_block_size,
-           (unsigned int)cli->map.server_dos_major,
-           (unsigned int)cli->map.server_dos_minor,
-           (unsigned int)cli->map.server_proto_major,
-           (unsigned int)cli->map.server_proto_minor);
+/* Where the link goes, for the first line of `info` ("/dev/ttyUSB0", "pipe /tmp/x"). Set by main(). */
+static char g_link_desc[256] = "the serial port";
 
-    printf("Server drives reported: %u\n", (unsigned int)cli->map.server_drive_count);
+/* Seconds the transfer of `bytes` takes at `baud` (10 bits on the wire per byte). */
+static double link_seconds(uint64_t bytes, unsigned long baud) {
+    return (baud != 0UL) ? ((double)bytes * 10.0 / (double)baud) : 0.0;
+}
+
+/* Reads the whole FAT and counts the free clusters: the one way to learn the free space, and it
+ * costs one transfer of the FAT (about 1 s for 16 KB at 115200 baud, 12 s for 128 KB). */
+static bool remote_fat_free_bytes(olnk_client_t *cli, const remote_fat_vol_t *vol, int64_t *out_free) {
+    uint32_t fat_bytes = (uint32_t)vol->bpb.sectors_per_fat * (uint32_t)vol->bps;
+    uint32_t chunk = (uint32_t)cli->link.max_block_size / (uint32_t)vol->bps;
+    uint32_t done = 0UL;
+    uint8_t *fat;
+    int64_t clusters;
+    char label[32];
+
+    *out_free = -1;
+    if (chunk == 0UL) {
+        chunk = 1UL;
+    }
+    fat = (uint8_t *)malloc(fat_bytes);
+    if (fat == NULL) {
+        return true;
+    }
+    (void)snprintf(label, sizeof(label), "Reading free space of %c:", (char)('A' + (char)vol->unit));
+    cli_progress_begin(label, (uint64_t)fat_bytes);
+    while (done < fat_bytes) {
+        olnk_sector_io_resp_t ior;
+        uint32_t secs = (fat_bytes - done) / (uint32_t)vol->bps;
+        if (secs > chunk) {
+            secs = chunk;
+        }
+        if (sector_io_bad(olnk_client_read_sectors(
+                 cli, vol->unit, vol->bpb.media_descriptor,
+                 vol->fat_start_lba + (done / (uint32_t)vol->bps), (uint16_t)secs, vol->bps,
+                 &fat[done], fat_bytes - done, &ior), &ior, "reading from the drive")) {
+            (void)cli_progress_end(0);
+            free(fat);
+            return false;
+        }
+        if (ior.sectors_transferred != (uint16_t)secs) {
+            (void)cli_progress_end(0);
+            free(fat);
+            cli_error("the server returned fewer sectors than requested");
+            return false;
+        }
+        done += secs * (uint32_t)vol->bps;
+        cli_progress_update((uint64_t)done);
+    }
+    (void)cli_progress_end(1);
+    clusters = view_fat_free_clusters(fat, fat_bytes, vol->is_fat12, vol->max_cluster);
+    free(fat);
+    if (clusters >= 0) {
+        *out_free = clusters * (int64_t)vol->bpb.sectors_per_cluster * (int64_t)vol->bps;
+    }
+    return true;
+}
+
+/* Volume label from the server, without the padding. */
+static void drive_label(olnk_client_t *cli, uint8_t unit, char out[16]) {
+    olnk_get_drive_info_resp_t ginfo;
+    size_t n;
+
+    memset(&ginfo, 0, sizeof(ginfo));
+    out[0] = '\0';
+    if (olnk_client_get_drive_info(cli, unit, &ginfo) != OLNK_OK) {
+        return;
+    }
+    ginfo.volume_label[sizeof(ginfo.volume_label) - 1U] = '\0';
+    (void)snprintf(out, 16U, "%s", ginfo.volume_label);
+    n = strlen(out);
+    while ((n > 0U) && (out[n - 1U] == ' ')) {
+        out[--n] = '\0';
+    }
+}
+
+static int lost_link_error(char letter) {
+    cli_error_code(CLI_EXIT_CONNECT, "lost contact with the server while reading drive %c:", letter);
+    cli_hint("check the cable and that opensvr (or INTERSVR) is still running");
+    return cli_fail();
+}
+
+/* force_free: always read the free space; otherwise only when that takes about 2 s or less. */
+static int cmd_info(olnk_client_t *cli, bool force_free) {
+    view_drive_t drives[OLNK_MAX_DRIVES];
+    view_info_t info;
+    size_t i;
+    size_t nd = 0U;
+    size_t skipped = 0U;
+    unsigned long baud = (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx);
+    char *text;
+
+    memset(drives, 0, sizeof(drives));
     for (i = 0U; i < OLNK_MAX_DRIVES; ++i) {
         uint8_t entry = cli->map.drive_map_resp[i];
         uint8_t u;
-        olnk_get_drive_info_resp_t ginfo;
+        view_drive_t *d;
         olnk_media_check_resp_t mchk;
         olnk_build_bpb_resp_t bpb;
         olnk_generic_ioctl_mid_t mid;
@@ -1571,80 +1676,168 @@ static int cmd_info(olnk_client_t *cli) {
             continue;
         }
         u = (uint8_t)(entry & 0x7FU);
-        memset(&ginfo, 0, sizeof(ginfo));
+        d = &drives[nd++];
         memset(&mchk, 0, sizeof(mchk));
         memset(&bpb, 0, sizeof(bpb));
         memset(&mid, 0, sizeof(mid));
 
-        (void)olnk_client_get_drive_info(cli, u, &ginfo);
+        d->letter = (char)('A' + (char)u);
+        d->unit = (unsigned int)u;
+        d->slot = (unsigned int)i;
+        d->attr = (unsigned int)cli->map.server_drive_attrs[u];
+        d->read_only = ((entry & OLNK_MAP_READONLY_BIT) != 0U);
+        d->free_bytes = -1;
+
         (void)olnk_client_media_check(cli, u, 0xF8U, &mchk);
         (void)olnk_client_build_bpb(cli, u, 0xF8U, &bpb);
+        if (((bpb.status & OLNK_DOS_STATUS_ERROR) != 0U) || !bpb.has_bpb) {
+            continue; /* shown as "not ready" */
+        }
+        {
+            remote_fat_vol_t *vol = (remote_fat_vol_t *)malloc(sizeof(*vol));
+            bool mounted;
+            bool free_ok = true;
+            if (vol == NULL) {
+                cli_error("out of memory");
+                return cli_fail();
+            }
+            /* A drive that cannot be read is shown as such; only a lost link ends the command. */
+            cli_set_muted(1);
+            mounted = remote_fat_mount(cli, u, vol);
+            if (!mounted) {
+                int code = cli_fail();
+                cli_set_muted(0);
+                free(vol);
+                if (code == (int)CLI_EXIT_CONNECT) {
+                    return lost_link_error(d->letter);
+                }
+                (void)snprintf(d->problem, sizeof(d->problem), "unsupported format");
+                continue;
+            }
+            d->ready = 1;
+            d->fat_bits = vol->is_fat12 ? 12 : 16;
+            d->total_bytes = (uint64_t)vol->total_sectors * (uint64_t)vol->bps;
+            d->sector_size = (unsigned int)vol->bps;
+            d->sectors_per_cluster = (unsigned int)vol->bpb.sectors_per_cluster;
+            d->reserved_sectors = (unsigned int)vol->bpb.reserved_sectors;
+            d->num_fats = (unsigned int)vol->bpb.num_fats;
+            d->root_entries = (unsigned int)vol->bpb.root_entries;
+            d->sectors_per_fat = (unsigned int)vol->bpb.sectors_per_fat;
+            d->media_id = (unsigned int)vol->bpb.media_descriptor;
+            d->total_sectors = vol->total_sectors;
+            if (force_free ||
+                (link_seconds((uint64_t)vol->bpb.sectors_per_fat * (uint64_t)vol->bps, baud) <= 2.0)) {
+                free_ok = remote_fat_free_bytes(cli, vol, &d->free_bytes);
+            } else {
+                skipped += 1U;
+            }
+            cli_set_muted(0);
+            free(vol);
+            if (!free_ok) {
+                int code = cli_fail();
+                d->free_bytes = -1;
+                if (code == (int)CLI_EXIT_CONNECT) {
+                    return lost_link_error(d->letter);
+                }
+                /* A read error in the FAT: the drive is listed without its free space. */
+            }
+        }
+        drive_label(cli, u, d->label);
         (void)olnk_client_get_media_id(cli, u, &mid_st, &mid);
-
-        printf("  Slot %u -> Server %c: (unit=%u, attr=0x%04X%s) size='%s' label='%s'\n",
-               (unsigned int)i,
-               (char)('A' + (char)u),
-               (unsigned int)u,
-               (unsigned int)cli->map.server_drive_attrs[u],
-               ((entry & OLNK_MAP_READONLY_BIT) != 0U) ? ", RO" : "",
-               ginfo.size_string,
-               ginfo.volume_label);
-
-        if (((bpb.status & OLNK_DOS_STATUS_ERROR) == 0U) && bpb.has_bpb) {
-            uint32_t tot = (bpb.bpb.total_sectors_16 != 0U)
-                               ? (uint32_t)bpb.bpb.total_sectors_16
-                               : bpb.bpb.total_sectors_32;
-            printf("    BPB: bps=%u spc=%u res=%u fats=%u root=%u spf=%u total=%lu media=0x%02X\n",
-                   (unsigned int)bpb.bpb.bytes_per_sector,
-                   (unsigned int)bpb.bpb.sectors_per_cluster,
-                   (unsigned int)bpb.bpb.reserved_sectors,
-                   (unsigned int)bpb.bpb.num_fats,
-                   (unsigned int)bpb.bpb.root_entries,
-                   (unsigned int)bpb.bpb.sectors_per_fat,
-                   (unsigned long)tot,
-                   (unsigned int)bpb.bpb.media_descriptor);
-        } else {
-            printf("    BPB: status=0x%04X (%s)\n", (unsigned int)bpb.status, dos_err_name(bpb.status));
-        }
-
         if ((mid_st & OLNK_DOS_STATUS_ERROR) == 0U) {
-            printf("    MID: serial=%08lX label='%.11s' fs='%.8s'\n",
-                   (unsigned long)mid.serial_number,
-                   (const char *)mid.volume_label,
-                   (const char *)mid.filesystem_type);
+            d->has_serial = 1;
+            d->serial = mid.serial_number;
         }
+    }
+
+    memset(&info, 0, sizeof(info));
+    info.link = g_link_desc;
+    info.baud = baud;
+    info.server_id = cli->link.server_id;
+    info.max_block = (unsigned int)cli->link.max_block_size;
+    info.dos_major = (unsigned int)cli->map.server_dos_major;
+    info.dos_minor = (unsigned int)cli->map.server_dos_minor;
+    info.proto_major = (unsigned int)cli->map.server_proto_major;
+    info.proto_minor = (unsigned int)cli->map.server_proto_minor;
+    info.drives = drives;
+    info.drive_count = nd;
+    text = view_info(&info, cli_verbosity() >= CLI_VERBOSE);
+    if (text == NULL) {
+        cli_error("out of memory");
+        return cli_fail();
+    }
+    fputs(text, stdout);
+    free(text);
+    if (skipped > 0U) {
+        cli_info("use 'info --free' to show the free space of all drives");
     }
     return 0;
 }
 
-static int cmd_ls(olnk_client_t *cli, uint8_t unit, const char *subdir) {
-    remote_fat_vol_t vol;
+/* `ls`: exact_bytes = sizes in plain bytes (-l/--bytes). */
+static int cmd_ls(olnk_client_t *cli, uint8_t unit, const char *subdir, bool exact_bytes) {
+    remote_fat_vol_t *vol = (remote_fat_vol_t *)malloc(sizeof(*vol));
     fat_dirent_t dir;
+    view_list_t list = { NULL, 0U, 0U };
+    view_ls_opts_t vo;
+    char path[200];
+    char label[16];
+    char *text;
+    size_t n;
+    size_t k;
+    bool ok;
 
+    if (vol == NULL) {
+        cli_error("out of memory");
+        return cli_fail();
+    }
     subdir = split_drive(subdir, &unit);
-    if (!remote_fat_mount(cli, unit, &vol)) {
+    if (!remote_fat_mount(cli, unit, vol)) {
+        free(vol);
         return cli_fail();
     }
 
+    memset(&dir, 0, sizeof(dir));
     if ((subdir != NULL) && (subdir[0] != '\0')) {
-        if (!resolve_fat_path(cli, &vol, subdir, &dir) || (!dir.is_dir)) {
+        if (!resolve_fat_path(cli, vol, subdir, &dir) || (!dir.is_dir)) {
             if (!cli_pending()) {
                 cli_error_code(CLI_EXIT_NOT_FOUND, "directory not found: %s", subdir);
             }
+            free(vol);
             return cli_fail();
         }
-        printf("Directory of %c:\\%s (%s, %lu sectors):\n",
-               (char)('A' + (char)unit), subdir,
-               vol.is_fat12 ? "FAT12" : "FAT16",
-               (unsigned long)vol.total_sectors);
-        return scan_dir_entries(cli, &vol, dir.start_cluster, NULL, NULL) ? 0 : cli_fail();
+    }
+    /* "C:\GAMES": backslashes, no trailing separator. */
+    (void)snprintf(path, sizeof(path), "%c:\\%s", (char)('A' + (char)unit),
+                   ((subdir != NULL) ? subdir : ""));
+    for (k = 0U; path[k] != '\0'; ++k) {
+        path[k] = (path[k] == '/') ? '\\' : (char)toupper((unsigned char)path[k]);
+    }
+    n = strlen(path);
+    while ((n > 3U) && (path[n - 1U] == '\\')) {
+        path[--n] = '\0';
     }
 
-    printf("Directory of %c:\\ (%s, %lu sectors):\n",
-           (char)('A' + (char)unit),
-           vol.is_fat12 ? "FAT12" : "FAT16",
-           (unsigned long)vol.total_sectors);
-    return scan_dir_entries(cli, &vol, 0U, NULL, NULL) ? 0 : cli_fail();
+    ok = scan_dir_impl(cli, vol, dir.start_cluster, NULL, NULL, &list);
+    free(vol);
+    if (!ok) {
+        view_list_free(&list);
+        return cli_fail();
+    }
+    drive_label(cli, unit, label);
+    vo.path = path;
+    vo.label = label;
+    vo.exact_bytes = exact_bytes ? 1 : 0;
+    vo.show_attrs = (cli_verbosity() >= CLI_VERBOSE) ? 1 : 0;
+    text = view_listing(&list, &vo);
+    view_list_free(&list);
+    if (text == NULL) {
+        cli_error("out of memory");
+        return cli_fail();
+    }
+    fputs(text, stdout);
+    free(text);
+    return 0;
 }
 
 typedef bool (*fat_get_write_fn)(const uint8_t *src, size_t len, void *ud);
@@ -2617,8 +2810,8 @@ static int selftest_sector_size(uint16_t bps, bool supported, uint32_t file_size
     if ((cmd_mkdir(&cli, 0U, "SUBDIR") != 0) ||
         !fat_put_bytes(&cli, 0U, tx, file_size, "SUBDIR/BIG.BIN") ||
         !fat_put_bytes(&cli, 0U, tx, 100UL, "SMALL.BIN") ||
-        (cmd_ls(&cli, 0U, "SUBDIR") != 0) ||
-        (cmd_ls(&cli, 0U, "") != 0)) {
+        (cmd_ls(&cli, 0U, "SUBDIR", false) != 0) ||
+        (cmd_ls(&cli, 0U, "", false) != 0)) {
         fprintf(stderr, "openlnk self-test FAIL: bps %u mkdir/put/ls\n", (unsigned int)bps);
         return 32;
     }
@@ -2774,7 +2967,7 @@ static int run_self_test(void) {
         fprintf(stderr, "openlnk self-test FAIL: put SUBDIR/TEST.BIN\n");
         return 13;
     }
-    if (cmd_ls(&cli, 0U, "SUBDIR") != 0) {
+    if (cmd_ls(&cli, 0U, "SUBDIR", false) != 0) {
         fprintf(stderr, "openlnk self-test FAIL: ls SUBDIR\n");
         return 14;
     }
@@ -2982,6 +3175,10 @@ static int run_self_test(void) {
         fprintf(stderr, "openlnk self-test FAIL: progress formatting\n");
         return 1;
     }
+    if (view_self_test() != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: ls/info formatting\n");
+        return 1;
+    }
     if (cli_xfer_self_test() != 0) {
         fprintf(stderr, "openlnk self-test FAIL: get/put arguments\n");
         return 1;
@@ -3019,13 +3216,23 @@ static bool shell_resolve(const shell_state_t *sh, const char *arg, uint8_t *out
     size_t pos;
     size_t i;
     uint8_t unit = sh->unit;
-    const char *rest = split_drive((arg != NULL) ? arg : "", &unit);
+    const char *rest;
     char *tok;
+    bool absolute;
+
+    {
+        /* Absolute means a separator right after the optional drive ("/", "\\", "C:\\X"); split_drive()
+         * strips it, so look before splitting. "C:X" stays relative to that drive's current folder. */
+        const char *a = (arg != NULL) ? arg : "";
+        const char *after = (isalpha((unsigned char)a[0]) && (a[1] == ':')) ? &a[2] : a;
+        absolute = ((after[0] == '\\') || (after[0] == '/'));
+        rest = split_drive(a, &unit);
+    }
 
     if (unit >= OLNK_MAX_DRIVES) {
         return false;
     }
-    if ((rest[0] == '\\') || (rest[0] == '/')) {
+    if (absolute) {
         (void)snprintf(tmp, sizeof(tmp), "%s", rest);
     } else {
         (void)snprintf(tmp, sizeof(tmp), "%s\\%s", sh->cwd[unit], rest);
@@ -3258,7 +3465,11 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
                     cli_hint("type 'help' for the list of commands");
                 }
             } else if (strcmp(cmd, "info") == 0) {
-                crc = cmd_info(cli);
+                if ((arg1 != NULL) && (strcmp(arg1, "--free") != 0)) {
+                    cli_error("usage: info [--free]");
+                } else {
+                    crc = cmd_info(cli, arg1 != NULL);
+                }
             } else if (isalpha((unsigned char)cmd[0]) && (cmd[1] == ':') && (cmd[2] == '\0')) {
                 shell_chdir(cli, &sh, cmd);           /* "D:" switches drive, like DOS */
             } else if ((strcmp(cmd, "cd") == 0) || (strcmp(cmd, "chdir") == 0)) {
@@ -3278,10 +3489,16 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
                     cli_error("usage: unit <A..Z | 0..25>");
                 }
             } else if ((strcmp(cmd, "ls") == 0) || (strcmp(cmd, "dir") == 0)) {
-                if (shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
-                    crc = cmd_ls(cli, u, full);
+                bool exact = false;
+                const char *lpath = arg1;
+                if ((lpath != NULL) && ((strcmp(lpath, "-l") == 0) || (strcmp(lpath, "--bytes") == 0))) {
+                    exact = true;
+                    lpath = arg2;
+                }
+                if (shell_resolve(&sh, lpath, &u, full, sizeof(full))) {
+                    crc = cmd_ls(cli, u, full, exact);
                 } else {
-                    cli_error("invalid path: %s", (arg1 != NULL) ? arg1 : "");
+                    cli_error("invalid path: %s", (lpath != NULL) ? lpath : "");
                 }
             } else if (strcmp(cmd, "cat") == 0) {
                 if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
@@ -3453,6 +3670,8 @@ int main(int argc, char **argv) {
     uint32_t sector_count = 0UL;
     bool verify_write = false;
     bool force_overwrite = false;
+    bool exact_bytes = false;
+    bool force_free = false;
     bool opts_ended = false;
     const char *xfer_src = NULL;
     const char *xfer_dst = NULL;
@@ -3544,6 +3763,10 @@ int main(int argc, char **argv) {
             verify_write = true;
         } else if ((strcmp(argv[i], "-f") == 0) || (strcmp(argv[i], "--force") == 0)) {
             force_overwrite = true;
+        } else if (strcmp(argv[i], "--free") == 0) {
+            force_free = true;
+        } else if ((strcmp(argv[i], "-l") == 0) || (strcmp(argv[i], "--bytes") == 0)) {
+            exact_bytes = true;
         } else if ((argv[i][0] == '-') && (argv[i][1] != '\0')) { /* a lone "-" is an argument (stdout) */
             if (option_needs_value(argv[i])) {
                 return cli_usage_error("option '%s' needs a value", argv[i]);
@@ -3599,8 +3822,23 @@ int main(int argc, char **argv) {
         cli_hint("run 'openlnk --help' for usage");
         return (int)CLI_EXIT_USAGE;
     }
+    if (force_free && (strcmp(command, "info") != 0)) {
+        cli_error_code(CLI_EXIT_USAGE, "option --free only applies to info");
+        cli_hint("run 'openlnk --help' for usage");
+        return (int)CLI_EXIT_USAGE;
+    }
+    if (exact_bytes && (strcmp(command, "ls") != 0) && (strcmp(command, "dir") != 0)) {
+        cli_error_code(CLI_EXIT_USAGE, "option -l/--bytes only applies to ls");
+        cli_hint("run 'openlnk --help' for usage");
+        return (int)CLI_EXIT_USAGE;
+    }
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
         return cli_usage_error("no serial port given (use --port <device>)");
+    }
+    if (pipe_prefix != NULL) {
+        (void)snprintf(g_link_desc, sizeof(g_link_desc), "pipe %s", pipe_prefix);
+    } else {
+        (void)snprintf(g_link_desc, sizeof(g_link_desc), "%s", port_path);
     }
 
     {
@@ -3672,9 +3910,9 @@ int main(int argc, char **argv) {
 
         cli_reset();
         if (strcmp(command, "info") == 0) {
-            rc = cmd_info(&cli);
+            rc = cmd_info(&cli, force_free);
         } else if ((strcmp(command, "ls") == 0) || (strcmp(command, "dir") == 0)) {
-            rc = cmd_ls(&cli, target_unit, cmd_arg);
+            rc = cmd_ls(&cli, target_unit, cmd_arg, exact_bytes);
         } else if (strcmp(command, "cat") == 0) {
             rc = cmd_get(&cli, target_unit, cmd_arg, "-", false);
         } else if (strcmp(command, "get") == 0) {

@@ -85,9 +85,6 @@ int cli_parse_common_option(int argc, char **argv, int *i);
     "  --color <when>       Color messages: auto (default), always or never\n" \
     "                       (auto: only on a terminal, and not if NO_COLOR is set)\n"
 
-/* Formats a byte count for people: "512 bytes", "1.2 KB", "3.4 MB". */
-void cli_format_size(char *out, size_t cap, unsigned long bytes);
-
 /* Print "<prog>: error: ..." to stderr and remember `code` for cli_fail(). */
 void cli_error_code(cli_exit_t code, const char *fmt, ...) CLI_PRINTF_LIKE(2, 3);
 /* cli_error_code(CLI_EXIT_FAILURE, ...) */
@@ -105,6 +102,10 @@ int cli_usage_error(const char *fmt, ...) CLI_PRINTF_LIKE(1, 2);
  * if none was recorded) and resets it. Use as `return cli_fail();` in a
  * function that has just reported an error. */
 int cli_fail(void);
+
+/* While muted, error/hint/warning text is not printed (the error code is still
+ * recorded). For probing a drive where a failure is shown as part of normal output. */
+void cli_set_muted(int muted);
 
 /* Forgets any recorded error code (call at the start of every command). */
 void cli_reset(void);
