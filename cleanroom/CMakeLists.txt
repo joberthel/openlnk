@@ -66,7 +66,7 @@ if(GIT_FOUND)
 endif()
 
 if(OPENLNK_BUILD_DESKTOP)
-    add_executable(opensvr desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_progress.c desktop/server_help.c)
+    add_executable(opensvr desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_progress.c desktop/server_help.c desktop/server_status.c)
     target_link_libraries(opensvr PRIVATE openlnk_static)
 
     if(OPENLNK_FXB_COM)

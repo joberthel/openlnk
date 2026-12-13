@@ -41,6 +41,7 @@
 #include "cli_out.h"
 #include "cli_progress.h"
 #include "server_help.h"
+#include "server_status.h"
 
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
 #include "fxb_embedded.h"
@@ -85,6 +86,7 @@ typedef struct {
     olnk_drive_info_t info;
     bool present;
     bool write_protected;
+    char detail[200];    /* technical details, shown with -v */
 } file_drive_slot_t;
 
 typedef struct {
@@ -100,6 +102,7 @@ typedef struct {
     FILE *fp;
     bool present;
     bool is_stdout;
+    char path[256];
 } file_printer_port_t;
 
 typedef struct {
@@ -122,7 +125,7 @@ static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, cons
         port->fp = stdout;
         port->is_stdout = true;
         port->present = true;
-        cli_info("Printer LPT%u prints to standard output", (unsigned int)(lpt_index + 1U));
+        (void)snprintf(port->path, sizeof(port->path), "standard output");
         return true;
     }
     port->fp = fopen(path, "ab");
@@ -134,7 +137,7 @@ static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, cons
     }
     port->is_stdout = false;
     port->present = true;
-    cli_info("Printer LPT%u appends to %s", (unsigned int)(lpt_index + 1U), path);
+    (void)snprintf(port->path, sizeof(port->path), "%s", path);
     return true;
 }
 
@@ -380,8 +383,8 @@ static bool file_drive_attach(
     uint64_t fsize;
     uint8_t tail[OLNK_SECTOR_SIZE];
     bool is_vhd = false;
-    char size_str[10];
     char trim_lbl[12];
+    char fs_name[9];
 
     if ((set == NULL) || (unit >= OLNK_MAX_DRIVES) || (path == NULL)) {
         return false;
@@ -442,15 +445,13 @@ static bool file_drive_attach(
         set->drive_count = (uint8_t)(unit + 1U);
     }
 
-    olnk_fat_format_size_string(slot->info.total_sectors, slot->info.bpb.bytes_per_sector, size_str);
     olnk_label_trim_copy(trim_lbl, sizeof(trim_lbl), slot->info.volume_label, 11U);
-    cli_info("Sharing %s as drive %c: %s%s", path, (char)('A' + (char)unit), size_str,
-             slot->write_protected ? " (read-only)" : "");
-    cli_verbose("  %s image, unit %u, partition starts at sector %lu, %lu sectors, "
-                "file system %.8s, label '%s', serial %08lX",
-                is_vhd ? "VHD" : "Raw", (unsigned int)unit,
-                (unsigned long)slot->partition_lba, (unsigned long)slot->volume_sectors,
-                slot->info.filesystem_type, trim_lbl, (unsigned long)slot->info.volume_serial);
+    memcpy(fs_name, slot->info.filesystem_type, 8U);
+    fs_name[8] = '\0';
+    (void)snprintf(slot->detail, sizeof(slot->detail),
+                   "%s image, file system %s, label '%s', serial %08lX, %lu sectors",
+                   is_vhd ? "VHD" : "raw", fs_name, trim_lbl,
+                   (unsigned long)slot->info.volume_serial, (unsigned long)slot->volume_sectors);
     return true;
 }
 
@@ -466,7 +467,6 @@ static bool file_drive_attach_dir(
     file_drive_slot_t *slot;
     vfat_dir_drive_t *vfat;
     olnk_drive_info_t info;
-    char size_str[10];
     char trim_lbl[12];
 
     if ((set == NULL) || (unit >= OLNK_MAX_DRIVES) || (dir_path == NULL)) {
@@ -504,13 +504,10 @@ static bool file_drive_attach_dir(
         set->drive_count = (uint8_t)(unit + 1U);
     }
 
-    olnk_fat_format_size_string(info.total_sectors, info.bpb.bytes_per_sector, size_str);
     olnk_label_trim_copy(trim_lbl, sizeof(trim_lbl), info.volume_label, 11U);
-    cli_info("Sharing folder %s as drive %c: %s%s", dir_path, (char)('A' + (char)unit), size_str,
-             read_only ? " (read-only)" : "");
-    cli_verbose("  folder share, unit %u, %lu sectors, file system FAT16, label '%s', serial %08lX",
-                (unsigned int)unit, (unsigned long)info.total_sectors, trim_lbl,
-                (unsigned long)info.volume_serial);
+    (void)snprintf(slot->detail, sizeof(slot->detail),
+                   "folder, file system FAT16, label '%s', serial %08lX, %lu sectors",
+                   trim_lbl, (unsigned long)info.volume_serial, (unsigned long)info.total_sectors);
     return true;
 }
 
@@ -1151,12 +1148,91 @@ static int run_self_test(void) {
  * Desktop Serial & 86Box Named Pipe Transports (POSIX & Win32)
  * ========================================================================= */
 
+/* Set by Ctrl-C / SIGTERM (POSIX) or Ctrl-C / Ctrl-Break / closing the console (Windows). */
 static volatile sig_atomic_t g_stop_requested = 0;
+/* True while --rcopy runs: serial reads and writes then fail as soon as a stop is requested. */
+static volatile sig_atomic_t g_abort_io_on_stop = 0;
+#if defined(_WIN32)
+static volatile LONG g_shutdown_done = 0;
+#endif
 
+#if defined(_WIN32)
+static BOOL WINAPI console_ctrl_handler(DWORD type) {
+    switch (type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            if (g_stop_requested) {
+                /* second request: quit immediately */
+                static const char msg[] = "opensvr: stopped immediately\r\n";
+                if (cli_verbosity() >= CLI_NORMAL) {
+                    DWORD wrote = 0UL;
+                    (void)WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)(sizeof(msg) - 1U),
+                                    &wrote, NULL);
+                }
+                (void)TerminateProcess(GetCurrentProcess(), 1U);
+            }
+            g_stop_requested = 1;
+            if ((type == CTRL_CLOSE_EVENT) || (type == CTRL_LOGOFF_EVENT) ||
+                (type == CTRL_SHUTDOWN_EVENT)) {
+                /* Windows ends the process when this handler returns: give the main
+                 * thread a few seconds to save and close everything first. */
+                int waited;
+                for (waited = 0; (waited < 45) && (g_shutdown_done == 0L); ++waited) {
+                    Sleep(100U);
+                }
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+static void install_stop_handlers(void) {
+    (void)SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+}
+
+static void mark_shutdown_done(void) {
+    g_shutdown_done = 1L;
+}
+#else
 static void handle_signal(int sig) {
     (void)sig;
+    if (g_stop_requested) {
+        /* Second request while shutting down: quit immediately. */
+        static const char msg[] = "opensvr: stopped immediately\n";
+        if ((cli_verbosity() >= CLI_NORMAL) && (write(STDERR_FILENO, msg, sizeof(msg) - 1U) < 0)) {
+            /* nothing more to do */
+        }
+        _exit(1);
+    }
     g_stop_requested = 1;
 }
+
+static void install_stop_handlers(void) {
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    struct sigaction sa;
+    size_t i;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: a waiting read returns so the loop sees the request */
+    for (i = 0U; i < (sizeof(sigs) / sizeof(sigs[0])); ++i) {
+        struct sigaction old;
+        /* Keep SIGHUP ignored when started with nohup. SIGINT and SIGTERM always
+         * stop the server, also when a script started it in the background. */
+        if ((sigs[i] == SIGHUP) && (sigaction(SIGHUP, NULL, &old) == 0) && (old.sa_handler == SIG_IGN)) {
+            continue;
+        }
+        (void)sigaction(sigs[i], &sa, NULL);
+    }
+}
+
+static void mark_shutdown_done(void) {
+}
+#endif
 
 static uint64_t monotonic_ms(void) {
 #if defined(_WIN32)
@@ -1168,10 +1244,238 @@ static uint64_t monotonic_ms(void) {
 #endif
 }
 
-static void on_verbose_event(const char *name, uint32_t a1, uint32_t a2, void *ud) {
-    (void)ud;
-    cli_debug("event %s: %lu (0x%lX), %lu",
-              name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
+/* What happened while the server ran; filled by the server loops, printed by main(). */
+typedef struct {
+    uint64_t elapsed_ms;
+    unsigned long sessions;
+    uint64_t bytes_read;
+    uint64_t bytes_written;
+    bool ran;             /* the loop was entered, so a stop line is due */
+    bool lost_port;       /* ended because the serial port went away */
+} server_summary_t;
+
+/* Session events reported by the protocol engine (see olnk_server_set_event_callback). */
+typedef struct {
+    const olnk_server_t *srv;
+    bool in_tick;          /* the event was raised by the timer, not by incoming data */
+    bool idle_due;         /* in_tick, and the idle fallback to 9600 baud is what is due */
+    bool idle_dropped;     /* the last link end was an idle fallback */
+    bool connected;
+    unsigned long sessions;
+    uint32_t sector_bytes;
+    uint32_t base_rpc;     /* counters at the start of the current session */
+    uint32_t base_read;
+    uint32_t base_written;
+} server_events_t;
+
+static void events_session_summary(const server_events_t *ev, const char *ts, const char *what) {
+    char rd[32];
+    char wr[32];
+    srvmsg_format_size((uint64_t)(ev->srv->sectors_read_total - ev->base_read) * ev->sector_bytes,
+                       rd, sizeof(rd));
+    srvmsg_format_size((uint64_t)(ev->srv->sectors_written_total - ev->base_written) * ev->sector_bytes,
+                       wr, sizeof(wr));
+    cli_verbose("%s  %s: %lu requests, %s read, %s written", ts, what,
+                (unsigned long)(ev->srv->rpc_count - ev->base_rpc), rd, wr);
+}
+
+static void on_server_event(const char *name, uint32_t a1, uint32_t a2, void *ud) {
+    server_events_t *ev = (server_events_t *)ud;
+    char ts[16];
+
+    if (cli_verbosity() >= CLI_DEBUG) {
+        cli_debug("event %s: %lu (0x%lX), %lu",
+                  name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
+    }
+    if (cli_verbosity() < CLI_NORMAL) {
+        return;
+    }
+    srvmsg_timestamp(ts, sizeof(ts));
+    if (strcmp(name, "SESSION_SYNC") == 0) {
+        if (ev->connected && (a2 == 1UL)) {
+            return; /* the same DOS PC asked again without having left */
+        }
+        if (ev->idle_dropped && (a2 == 1UL)) {
+            /* The same DOS PC is back after the idle fallback: not a new session. */
+            ev->idle_dropped = false;
+            ev->connected = true;
+            cli_info("%s  DOS PC connected again (%lu baud)", ts,
+                     (unsigned long)olnk_baud_index_to_bps(ev->srv->link.current_baud_idx));
+            return;
+        }
+        ev->idle_dropped = false;
+        ev->sessions += 1UL;
+        ev->connected = true;
+        ev->base_rpc = ev->srv->rpc_count;
+        ev->base_read = ev->srv->sectors_read_total;
+        ev->base_written = ev->srv->sectors_written_total;
+        cli_info("%s  DOS PC connected (%lu baud)", ts,
+                 (unsigned long)olnk_baud_index_to_bps(ev->srv->link.current_baud_idx));
+    } else if (strcmp(name, "BAUD_SWITCH") == 0) {
+        cli_verbose("%s  link speed %lu baud", ts, (unsigned long)a1);
+    } else if (strcmp(name, "DISCONNECT") == 0) {
+        if (ev->connected) {
+            if (ev->in_tick && ev->idle_due) {
+                cli_info("%s  DOS PC idle for a while; link back to 9600 baud", ts);
+                ev->idle_dropped = true;
+            } else {
+                cli_verbose("%s  link lost", ts);
+                ev->idle_dropped = false;
+            }
+            if (cli_verbosity() >= CLI_VERBOSE) {
+                events_session_summary(ev, ts, "session ended");
+            }
+        }
+        ev->connected = false;
+    }
+}
+
+static void server_events_init(server_events_t *ev, const olnk_server_t *srv, const file_drive_set_t *drives) {
+    uint8_t u;
+    memset(ev, 0, sizeof(*ev));
+    ev->srv = srv;
+    ev->sector_bytes = OLNK_SECTOR_SIZE;
+    for (u = 0U; u < OLNK_MAX_DRIVES; ++u) {
+        if (drives->slots[u].present && (drives->slots[u].info.bpb.bytes_per_sector != 0U)) {
+            ev->sector_bytes = drives->slots[u].info.bpb.bytes_per_sector;
+            break;
+        }
+    }
+}
+
+static void server_summary_collect(
+    server_summary_t *sum,
+    const server_events_t *ev,
+    uint64_t started_ms
+) {
+    uint64_t now = monotonic_ms();
+    sum->ran = true;
+    sum->elapsed_ms = (now >= started_ms) ? (now - started_ms) : 0ULL;
+    sum->sessions = ev->sessions;
+    sum->bytes_read = (uint64_t)ev->srv->sectors_read_total * ev->sector_bytes;
+    sum->bytes_written = (uint64_t)ev->srv->sectors_written_total * ev->sector_bytes;
+    cli_verbose("  %lu requests, %lu sectors read, %lu written, %lu keepalives, %lu speed changes, "
+                "%lu frames ok, %lu bad",
+                (unsigned long)ev->srv->rpc_count,
+                (unsigned long)ev->srv->sectors_read_total,
+                (unsigned long)ev->srv->sectors_written_total,
+                (unsigned long)ev->srv->link.keepalives_ok,
+                (unsigned long)ev->srv->link.baud_switches,
+                (unsigned long)ev->srv->link.frames_rx_ok,
+                (unsigned long)ev->srv->link.frames_rx_err);
+}
+
+static void on_vfat_warning(const char *message) {
+    cli_warn("%s", message);
+}
+
+static void print_stop_line(const server_summary_t *sum) {
+    char line[160];
+    if (!sum->ran || sum->lost_port) {
+        return; /* the error message already explained why the server ended */
+    }
+    srvmsg_format_stop_line(sum->elapsed_ms / 1000ULL, sum->sessions, sum->bytes_read,
+                            sum->bytes_written, line, sizeof(line));
+    cli_info("%s", line);
+}
+
+static void server_print_start(
+    const char *port_path,
+    const char *pipe_prefix,
+    uint8_t max_baud_idx,
+    bool echo_mode,
+    uint32_t pace_us,
+    uint32_t idle_timeout_ms,
+    const file_drive_set_t *drives,
+    const file_printer_set_t *printers
+) {
+    char where[300];
+    char head[400];
+    char labels[OLNK_MAX_DRIVES][4];
+    char paths[OLNK_MAX_DRIVES][64];
+    size_t width = 0U;
+    unsigned int shown = 0U;
+    unsigned int printer_count = 0U;
+    uint8_t u;
+    size_t k;
+
+    if (cli_verbosity() < CLI_NORMAL) {
+        return;
+    }
+    for (u = 0U; u < OLNK_MAX_DRIVES; ++u) {
+        const file_drive_slot_t *sl = &drives->slots[u];
+        if (!sl->present) {
+            continue;
+        }
+        (void)snprintf(labels[u], sizeof(labels[u]), "%c:", (char)('A' + (char)u));
+        srvmsg_short_path(sl->path, paths[u], sizeof(paths[u]));
+        if (strlen(paths[u]) > width) {
+            width = strlen(paths[u]);
+        }
+        shown += 1U;
+    }
+    for (k = 0U; k < OLNK_MAX_LPTS; ++k) {
+        if (printers->ports[k].present) {
+            printer_count += 1U;
+        }
+    }
+
+    if (pipe_prefix != NULL) {
+        (void)snprintf(where, sizeof(where), "pipe %s", pipe_prefix);
+    } else {
+        (void)snprintf(where, sizeof(where), "%s", (port_path != NULL) ? port_path : "?");
+    }
+    if (shown > 0U) {
+        (void)snprintf(head, sizeof(head), "opensvr %s - sharing %u drive%s on %s (up to %lu baud)",
+                       OLNK_VERSION_STRING, shown, (shown == 1U) ? "" : "s", where,
+                       (unsigned long)olnk_baud_index_to_bps(max_baud_idx));
+    } else {
+        (void)snprintf(head, sizeof(head), "opensvr %s - sharing %u printer%s on %s (up to %lu baud)",
+                       OLNK_VERSION_STRING, printer_count, (printer_count == 1U) ? "" : "s", where,
+                       (unsigned long)olnk_baud_index_to_bps(max_baud_idx));
+    }
+    cli_info("%s", head);
+
+    for (u = 0U; u < OLNK_MAX_DRIVES; ++u) {
+        const file_drive_slot_t *sl = &drives->slots[u];
+        char size[32];
+        if (!sl->present) {
+            continue;
+        }
+        srvmsg_format_size((uint64_t)sl->info.total_sectors * sl->info.bpb.bytes_per_sector,
+                           size, sizeof(size));
+        cli_info("  %-3s %-*s  %s, %s, %s", labels[u], (int)width, paths[u],
+                 (sl->vfat != NULL) ? "folder" : "disk image", size,
+                 sl->write_protected ? "read-only" : "read-write");
+        cli_verbose("      %s", sl->detail);
+    }
+    if (shown > 0U) {
+        cli_info("  openlnk and INTERLNK use these letters; on the DOS PC, OPENLNK.SYS gives the "
+                 "drives its next free letters in this order.");
+    }
+    for (k = 0U; k < OLNK_MAX_LPTS; ++k) {
+        if (printers->ports[k].present) {
+            char lpt_path[64];
+            srvmsg_short_path(printers->ports[k].path, lpt_path, sizeof(lpt_path));
+            cli_info("  LPT%u -> %s", (unsigned int)(k + 1U), lpt_path);
+        }
+    }
+    cli_verbose("  frame mode: %s", echo_mode ? "byte-by-byte confirmed" : "fast (burst)");
+    if (idle_timeout_ms > 0UL) {
+        if ((idle_timeout_ms % 1000UL) == 0UL) {
+            cli_verbose("  idle timeout: %lu s (then back to 9600 baud)", (unsigned long)(idle_timeout_ms / 1000UL));
+        } else {
+            cli_verbose("  idle timeout: %lu ms (then back to 9600 baud)", (unsigned long)idle_timeout_ms);
+        }
+    } else {
+        cli_verbose("  idle timeout: off");
+    }
+    if (pipe_prefix != NULL) {
+        cli_verbose("  pace: %lu us per byte", (unsigned long)pace_us);
+    } else {
+        cli_verbose("  serial port starts at 9600 baud, 8N1");
+    }
+    cli_info("Waiting for the DOS PC... (press Ctrl-C to stop)");
 }
 
 static void rcopy_extract_dos_name(const char *path, char *out_name, size_t out_cap) {
@@ -1236,6 +1540,12 @@ static void rcopy_file_dos_timestamp(const char *path, uint16_t *out_time, uint1
 #endif
 }
 
+static int rcopy_interrupted(void) {
+    cli_error("interrupted; the files were not all copied to the DOS PC");
+    cli_hint("the DOS PC may still be waiting for the transfer; reset it before you try again");
+    return cli_fail();
+}
+
 static int run_rcopy_over_transport(
     olnk_transport_t tr,
     const char *fxb_com_path,
@@ -1280,6 +1590,8 @@ static int run_rcopy_over_transport(
 #endif
     }
 
+    g_abort_io_on_stop = 1;
+    install_stop_handlers();
     st = olnk_rcopy_sender_init(&sender, tr);
     if (st != OLNK_OK) {
         cli_error("--rcopy could not start (status %d)", (int)st);
@@ -1292,6 +1604,9 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
     if (st != OLNK_OK) {
+        if (g_stop_requested) {
+            return rcopy_interrupted();
+        }
         if (st == OLNK_ERR_CHECKSUM_MISMATCH) {
             cli_error("--rcopy could not upload FXB.COM intact (read-back differed 3 times)");
             cli_hint("on the DOS PC, run MODE COM1:2400,N,8,1,P (the ,P matters) before CTTY COM1");
@@ -1310,6 +1625,9 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase2_begin(&sender);
     if (st != OLNK_OK) {
+        if (g_stop_requested) {
+            return rcopy_interrupted();
+        }
         cli_error_code(CLI_EXIT_CONNECT, "--rcopy: FXB.COM on the DOS PC does not answer (status %d)", (int)st);
         return cli_fail();
     }
@@ -1390,6 +1708,9 @@ static int run_rcopy_over_transport(
         total_secs += cli_progress_end((st == OLNK_OK) ? 1 : 0);
         total_bytes += (uint64_t)sent;
         if (st != OLNK_OK) {
+            if (g_stop_requested) {
+                return rcopy_interrupted();
+            }
             cli_error("transfer of '%s' failed (status %d)",
                       file_paths[k], (int)st);
             return cli_fail();
@@ -1398,6 +1719,9 @@ static int run_rcopy_over_transport(
 
     st = olnk_rcopy_phase2_done(&sender);
     if (st != OLNK_OK) {
+        if (g_stop_requested) {
+            return rcopy_interrupted();
+        }
         cli_error("--rcopy could not finish the transfer (status %d)", (int)st);
         return cli_fail();
     }
@@ -1407,6 +1731,9 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase3_restore(&sender);
     if (st != OLNK_OK) {
+        if (g_stop_requested) {
+            return rcopy_interrupted();
+        }
         cli_error("--rcopy could not restore the DOS console (status %d)", (int)st);
         return cli_fail();
     }
@@ -1536,6 +1863,9 @@ static int win32_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *u
     win32_hal_t *hal = (win32_hal_t *)ud;
     DWORD got = 0UL;
     DWORD want = (len > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)len;
+    if (g_abort_io_on_stop && g_stop_requested) {
+        return -1; /* --rcopy was interrupted */
+    }
     if (!win32_update_timeouts(hal, timeout_ms, hal->last_tx_timeout_ms)) {
         return -1;
     }
@@ -1548,6 +1878,9 @@ static int win32_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *u
 static int win32_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
     win32_hal_t *hal = (win32_hal_t *)ud;
     size_t sent = 0U;
+    if (g_abort_io_on_stop && g_stop_requested) {
+        return -1; /* --rcopy was interrupted */
+    }
     if (!win32_update_timeouts(hal, hal->last_rx_timeout_ms, timeout_ms)) {
         return -1;
     }
@@ -1602,8 +1935,6 @@ static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
     hal->last_tx_timeout_ms = 1000UL;
     hal->timeouts_valid = false;
     (void)win32_update_timeouts(hal, 20UL, 1000UL);
-    cli_info("Listening on %s", norm);
-    cli_verbose("  serial port starts at 9600 baud, 8N1");
     return true;
 }
 
@@ -1622,9 +1953,12 @@ static int run_win32_server(
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
     file_drive_set_t *drives,
-    file_printer_set_t *printers
+    file_printer_set_t *printers,
+    server_summary_t *summary
 ) {
     static olnk_server_t srv;
+    static server_events_t events;
+    uint64_t started_ms;
     win32_hal_t hal;
     olnk_transport_t tr;
     uint64_t last_ms;
@@ -1660,19 +1994,14 @@ static int run_win32_server(
     srv.link.max_baud_idx = max_baud_idx;
     srv.link.local_requires_echo = echo_mode;
     srv.idle_disconnect_ms = idle_timeout_ms;
-    if (cli_verbosity() >= CLI_DEBUG) {
-        olnk_server_set_event_callback(&srv, on_verbose_event, NULL);
-    }
+    server_events_init(&events, &srv, drives);
+    olnk_server_set_event_callback(&srv, on_server_event, &events);
 
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    install_stop_handlers();
+    server_print_start(port_path, pipe_prefix, max_baud_idx, echo_mode, pace_us, idle_timeout_ms,
+                       drives, printers);
 
-    cli_info("Ready (%u drive%s). Press Ctrl-C to stop.", (unsigned int)drives->drive_count,
-             (drives->drive_count == 1U) ? "" : "s");
-    cli_verbose("  up to %lu baud, %s frame mode",
-                (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
-                echo_mode ? "byte-by-byte confirmed" : "fast");
-
+    started_ms = monotonic_ms();
     last_ms = monotonic_ms();
     while (!g_stop_requested) {
         uint8_t buf[64];
@@ -1682,28 +2011,38 @@ static int run_win32_server(
         last_ms = now_ms;
 
         if (n < 0) {
+            if (g_stop_requested) {
+                break;
+            }
             cli_error_code(CLI_EXIT_CONNECT, "lost the connection to the serial port");
+            cli_hint("check the cable and the USB adapter, then start opensvr again");
             exit_code = (int)CLI_EXIT_CONNECT;
+            summary->lost_port = true;
             break;
         }
         if (n > 0) {
             olnk_server_feed_bytes(&srv, buf, (size_t)n);
             last_ms = monotonic_ms();
         } else if (dt_ms > 0UL) {
+            events.idle_due = (srv.idle_disconnect_ms > 0UL) &&
+                              (srv.srv_state == (uint8_t)OLNK_SRV_IDLE_RX) &&
+                              (srv.link.current_baud_idx > (uint8_t)OLNK_BAUD_9600) &&
+                              ((srv.idle_elapsed_ms + dt_ms) >= srv.idle_disconnect_ms);
+            events.in_tick = true;
             olnk_server_tick(&srv, dt_ms);
+            events.in_tick = false;
+            events.idle_due = false;
         }
     }
 
-    cli_info("Stopped.");
-    cli_verbose("  requests=%lu sectors read=%lu written=%lu keepalives=%lu speed changes=%lu "
-                "frames ok=%lu bad=%lu",
-                (unsigned long)srv.rpc_count,
-                (unsigned long)srv.sectors_read_total,
-                (unsigned long)srv.sectors_written_total,
-                (unsigned long)srv.link.keepalives_ok,
-                (unsigned long)srv.link.baud_switches,
-                (unsigned long)srv.link.frames_rx_ok,
-                (unsigned long)srv.link.frames_rx_err);
+    if (cli_verbosity() >= CLI_VERBOSE) {
+        if (events.connected) {
+            char ts[16];
+            srvmsg_timestamp(ts, sizeof(ts));
+            events_session_summary(&events, ts, "session at stop");
+        }
+    }
+    server_summary_collect(summary, &events, started_ms);
     win32_close_hal(&hal);
     return exit_code;
 }
@@ -1845,6 +2184,10 @@ static int posix_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *u
     struct timeval tv;
     int rc;
 
+    if (g_abort_io_on_stop && g_stop_requested) {
+        return -1; /* --rcopy was interrupted */
+    }
+
     FD_ZERO(&rfds);
     FD_SET(hal->rx_fd, &rfds);
     tv.tv_sec = (time_t)(timeout_ms / 1000UL);
@@ -1866,6 +2209,11 @@ static int posix_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *u
             }
             return -1;
         }
+        if ((n == 0) && hal->is_serial) {
+            /* A readable serial port that returns no data was hung up: the device is gone
+             * (a pipe may also report "no writer" between two clients, so only serial counts). */
+            return -1;
+        }
         return (int)n;
     }
 }
@@ -1873,6 +2221,10 @@ static int posix_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *u
 static int posix_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
     posix_hal_t *hal = (posix_hal_t *)ud;
     size_t sent = 0U;
+
+    if (g_abort_io_on_stop && g_stop_requested) {
+        return -1; /* --rcopy was interrupted */
+    }
 
     while (sent < len) {
         size_t chunk = (hal->pace_us > 0UL) ? 1U : (len - sent);
@@ -1963,7 +2315,6 @@ static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
         /* discard */
     }
 
-    cli_info("Listening on pipe %s (.in/.out)", prefix);
     return true;
 }
 
@@ -1983,8 +2334,6 @@ static bool posix_open_serial(const char *port_path, posix_hal_t *hal) {
     hal->tx_fd = fd;
     hal->is_serial = true;
     hal->baud = 9600UL;
-    cli_info("Listening on %s", port_path);
-    cli_verbose("  serial port starts at 9600 baud, 8N1");
     return true;
 }
 
@@ -2007,9 +2356,12 @@ static int run_posix_server(
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
     file_drive_set_t *drives,
-    file_printer_set_t *printers
+    file_printer_set_t *printers,
+    server_summary_t *summary
 ) {
     static olnk_server_t srv;
+    static server_events_t events;
+    uint64_t started_ms;
     posix_hal_t hal;
     olnk_transport_t tr;
     uint64_t last_ms;
@@ -2049,19 +2401,14 @@ static int run_posix_server(
     srv.link.local_requires_echo = echo_mode;
     /* Auto-recover back to 9600 bps after idle_timeout_ms of silence (0 = disabled) */
     srv.idle_disconnect_ms = idle_timeout_ms;
-    if (cli_verbosity() >= CLI_DEBUG) {
-        olnk_server_set_event_callback(&srv, on_verbose_event, NULL);
-    }
+    server_events_init(&events, &srv, drives);
+    olnk_server_set_event_callback(&srv, on_server_event, &events);
 
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    install_stop_handlers();
+    server_print_start(port_path, pipe_prefix, max_baud_idx, echo_mode, pace_us, idle_timeout_ms,
+                       drives, printers);
 
-    cli_info("Ready (%u drive%s). Press Ctrl-C to stop.", (unsigned int)drives->drive_count,
-             (drives->drive_count == 1U) ? "" : "s");
-    cli_verbose("  up to %lu baud, %s frame mode",
-                (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
-                echo_mode ? "byte-by-byte confirmed" : "fast");
-
+    started_ms = monotonic_ms();
     last_ms = monotonic_ms();
     while (!g_stop_requested) {
         uint8_t buf[64];
@@ -2071,8 +2418,13 @@ static int run_posix_server(
         last_ms = now_ms;
 
         if (n < 0) {
+            if (g_stop_requested) {
+                break;
+            }
             cli_error_code(CLI_EXIT_CONNECT, "lost the connection to the serial port");
+            cli_hint("check the cable and the USB adapter, then start opensvr again");
             exit_code = (int)CLI_EXIT_CONNECT;
+            summary->lost_port = true;
             break;
         }
         if (n > 0) {
@@ -2080,20 +2432,25 @@ static int run_posix_server(
             /* Do not charge disk/V-FAT/serial TX processing time to the next silence tick */
             last_ms = monotonic_ms();
         } else if (dt_ms > 0UL) {
+            events.idle_due = (srv.idle_disconnect_ms > 0UL) &&
+                              (srv.srv_state == (uint8_t)OLNK_SRV_IDLE_RX) &&
+                              (srv.link.current_baud_idx > (uint8_t)OLNK_BAUD_9600) &&
+                              ((srv.idle_elapsed_ms + dt_ms) >= srv.idle_disconnect_ms);
+            events.in_tick = true;
             olnk_server_tick(&srv, dt_ms);
+            events.in_tick = false;
+            events.idle_due = false;
         }
     }
 
-    cli_info("Stopped.");
-    cli_verbose("  requests=%lu sectors read=%lu written=%lu keepalives=%lu speed changes=%lu "
-                "frames ok=%lu bad=%lu",
-                (unsigned long)srv.rpc_count,
-                (unsigned long)srv.sectors_read_total,
-                (unsigned long)srv.sectors_written_total,
-                (unsigned long)srv.link.keepalives_ok,
-                (unsigned long)srv.link.baud_switches,
-                (unsigned long)srv.link.frames_rx_ok,
-                (unsigned long)srv.link.frames_rx_err);
+    if (cli_verbosity() >= CLI_VERBOSE) {
+        if (events.connected) {
+            char ts[16];
+            srvmsg_timestamp(ts, sizeof(ts));
+            events_session_summary(&events, ts, "session at stop");
+        }
+    }
+    server_summary_collect(summary, &events, started_ms);
     posix_close_hal(&hal);
     return exit_code;
 }
@@ -2197,6 +2554,7 @@ int main(int argc, char **argv) {
     const char *image_paths[OLNK_MAX_DRIVES];
     uint8_t image_units[OLNK_MAX_DRIVES];
     bool image_is_dir[OLNK_MAX_DRIVES];
+    server_summary_t summary;
     size_t image_count = 0U;
     bool has_lpt = false;
     uint8_t next_auto_unit = 0U;
@@ -2349,8 +2707,9 @@ int main(int argc, char **argv) {
     }
 
     if (rcopy_mode) {
+        int rc;
 #if defined(_WIN32)
-        return run_win32_rcopy(
+        rc = run_win32_rcopy(
             port_path,
             pipe_prefix,
             pace_us,
@@ -2359,8 +2718,10 @@ int main(int argc, char **argv) {
             rcopy_files,
             rcopy_file_count
         );
+        mark_shutdown_done();
+        return rc;
 #else
-        return run_posix_rcopy(
+        rc = run_posix_rcopy(
             port_path,
             pipe_prefix,
             pace_us,
@@ -2369,6 +2730,8 @@ int main(int argc, char **argv) {
             rcopy_files,
             rcopy_file_count
         );
+        mark_shutdown_done();
+        return rc;
 #endif
     }
 
@@ -2396,6 +2759,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    memset(&summary, 0, sizeof(summary));
+    vfat_dir_set_warn_handler(on_vfat_warning);
+
 #if defined(_WIN32)
     {
         int rc = run_win32_server(
@@ -2406,10 +2772,14 @@ int main(int argc, char **argv) {
             pace_us,
             idle_timeout_ms,
             &drives,
-            &printers
+            &printers,
+            &summary
         );
+        /* Save --dir changes to the host folders and close the spool files. */
         file_drive_set_close(&drives);
         file_printer_set_close(&printers);
+        mark_shutdown_done();
+        print_stop_line(&summary);
         return rc;
     }
 #else
@@ -2422,10 +2792,14 @@ int main(int argc, char **argv) {
             pace_us,
             idle_timeout_ms,
             &drives,
-            &printers
+            &printers,
+            &summary
         );
+        /* Save --dir changes to the host folders and close the spool files. */
         file_drive_set_close(&drives);
         file_printer_set_close(&printers);
+        mark_shutdown_done();
+        print_stop_line(&summary);
         return rc;
     }
 #endif

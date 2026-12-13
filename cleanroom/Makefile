@@ -24,8 +24,8 @@ all: libopenlnk.a opensvr openlnk openlnk-vector-check test_libopenlnk test_dos_
 libopenlnk.a: $(CORE_OBJS)
 	$(AR) rcs $@ $(CORE_OBJS)
 
-opensvr: desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_out.h desktop/cli_progress.c desktop/cli_progress.h desktop/server_help.c desktop/server_help.h include/openlnk/version.h libopenlnk.a
-	$(CC) $(CFLAGS) $(INCLUDES) $(VERSION_DEFS) desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_progress.c desktop/server_help.c libopenlnk.a -o $@
+opensvr: desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_out.h desktop/cli_progress.c desktop/cli_progress.h desktop/server_help.c desktop/server_help.h desktop/server_status.c desktop/server_status.h include/openlnk/version.h libopenlnk.a
+	$(CC) $(CFLAGS) $(INCLUDES) $(VERSION_DEFS) desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_progress.c desktop/server_help.c desktop/server_status.c libopenlnk.a -o $@
 
 openlnk: desktop/main_client.c desktop/cli_out.c desktop/cli_out.h desktop/cli_progress.c desktop/cli_progress.h desktop/cli_xfer.c desktop/cli_xfer.h desktop/client_help.c desktop/client_help.h desktop/client_view.c desktop/client_view.h include/openlnk/version.h libopenlnk.a
 	$(CC) $(CFLAGS) $(INCLUDES) $(VERSION_DEFS) desktop/main_client.c desktop/cli_out.c desktop/cli_progress.c desktop/cli_xfer.c desktop/client_help.c desktop/client_view.c libopenlnk.a -o $@

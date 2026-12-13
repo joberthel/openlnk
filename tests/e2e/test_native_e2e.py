@@ -10,6 +10,7 @@ Uses Python 3 standard library only.
   * Test E: --rcopy bootstrap + Burst-mode FXB transfer against mock DOS peer E2E
   * Test F: error format on stderr and exit codes over a working pipe connection
   * Test G: -q/-v, stdout carries data only, color only when requested
+  * Test M: opensvr start summary, session lines, clean stop on SIGINT/SIGTERM, lost serial port
 - Windows (win32):
   * --version and --self-test verification for opensvr.exe and openlnk.exe
   * Error format and exit codes that need no connection (usage errors, missing port)
@@ -1126,7 +1127,7 @@ def test_cli_quiet_output(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
             raise AssertionError(f"opensvr ({prog}): unexpected output\n{out!r}\n{err!r}")
         if prog == "quiet" and err != "":
             raise AssertionError(f"opensvr -q must be silent while running:\n{err}")
-        if prog == "default" and ("Listening on" not in err or "Ready" not in err):
+        if prog == "default" and ("sharing 1 drive" not in err or "Waiting for the DOS PC" not in err):
             raise AssertionError(f"opensvr default start lines missing:\n{err}")
         if prog == "verbose" and "FAT16" not in err:
             raise AssertionError(f"opensvr -v must show share details:\n{err}")
@@ -1708,6 +1709,252 @@ def test_cli_shell_absolute_paths(opensvr: Path, openlnk: Path, tmp_path: Path) 
     print("[Test L] PASSED")
 
 
+class StderrCollector:
+    """Collects the stderr lines of a subprocess in a thread, so tests can wait with deadlines."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.lines: list[str] = []
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._pump, args=(proc,), daemon=True)
+        self._thread.start()
+
+    def _pump(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            with self._lock:
+                self.lines.append(line.rstrip("\n"))
+
+    def snapshot(self) -> list[str]:
+        with self._lock:
+            return list(self.lines)
+
+    def count(self, needle: str) -> int:
+        return sum(1 for line in self.snapshot() if needle in line)
+
+    def wait_for(self, needle: str, timeout_s: float = 10.0, count: int = 1) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.count(needle) >= count:
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"timed out waiting for {count}x {needle!r} on opensvr stderr:\n" + "\n".join(self.snapshot()))
+
+    def finish(self) -> str:
+        self._thread.join(timeout=PROC_STOP_TIMEOUT_S)
+        return "\n".join(self.snapshot())
+
+
+def wait_exit(proc: subprocess.Popen[str], what: str, timeout_s: float = 10.0) -> int:
+    try:
+        return proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=PROC_STOP_TIMEOUT_S)
+        raise AssertionError(f"{what}: opensvr did not stop within {timeout_s} s")
+
+
+def _default_stop_signals() -> None:
+    """Child setup: the test may itself run as a background job, which ignores SIGINT."""
+    import signal
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def test_server_start_stop(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test M: start summary, session lines, stop on SIGINT/SIGTERM with --dir changes saved."""
+    import signal
+
+    print("[Test M] opensvr start summary, session lines and clean stop...")
+    share = tmp_path / "k_share"
+    hello_bytes, _ = create_share_fixture(share)
+    image = tmp_path / "k_disk.img"
+    make_fat12_floppy(image)
+    spool = tmp_path / "k_print.txt"
+    payload = bytes((i * 7) & 0xFF for i in range(40000))
+    src = tmp_path / "k_payload.bin"
+    src.write_bytes(payload)
+
+    def start(name: str, extra: list[str]) -> tuple[subprocess.Popen[str], StderrCollector, list[str]]:
+        pfx = tmp_path / f"k_pipe_{name}"
+        svr = subprocess.Popen(
+            [str(opensvr), "--pipe", str(pfx), "--dir", str(share), "--image", str(image),
+             "--lpt1", str(spool)] + extra,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=_default_stop_signals,
+        )
+        col = StderrCollector(svr)
+        wait_for_fifos(pfx, svr)
+        return svr, col, [str(openlnk), "--peer-pipe", str(pfx)]
+
+    # -q: nothing on stderr, not even when stopping; exit status 0.
+    svr, col, lnk = start("q", ["-q"])
+    try:
+        run_checked(lnk + ["ls"])
+        svr.send_signal(signal.SIGINT)
+        rc = wait_exit(svr, "-q SIGINT")
+        err = col.finish()
+        require_text(rc == 0 and err == "", f"-q: exit 0 and empty stderr (rc={rc}, stderr={err!r})")
+        require_text(svr.stdout is not None and svr.stdout.read() == "", "-q: empty stdout")
+    finally:
+        stop_server(svr)
+
+    # Normal: summary of the shares, one line per session, a stop line, files saved on stop.
+    for sig_name, sig in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM)):
+        svr, col, lnk = start(sig_name.lower(), [])
+        try:
+            col.wait_for("Waiting for the DOS PC")
+            text = "\n".join(col.snapshot())
+            require_text("opensvr 0." in text and "sharing 2 drives on pipe " in text, f"start line:\n{text}")
+            require_text("k_share" in text and "folder," in text and "read-write" in text, f"folder share line:\n{text}")
+            require_text("k_disk.img" in text and "disk image," in text, f"image share line:\n{text}")
+            require_text("LPT1 -> " in text and "k_print.txt" in text, f"printer line:\n{text}")
+            require_text("OPENLNK.SYS gives the drives its next free letters" in text, f"letters note:\n{text}")
+            require_text("\x1b" not in text and "[opensvr]" not in text, f"plain text:\n{text}")
+            require_text(any(re.match(r"^  A:\s+\S*k_share\s+folder,", line) for line in col.snapshot())
+                         and any(re.match(r"^  B:\s+\S*k_disk\.img\s+disk image,", line) for line in col.snapshot()),
+                         f"server letters A: and B: in share order:\n{text}")
+            require_text(col.count("DOS PC connected") == 0, "no session before a client connects")
+
+            dest = f"K{sig_name[3:]}.BIN"  # KINT.BIN / KTERM.BIN (8.3 names)
+            run_checked(lnk + ["put", str(src), dest])
+            col.wait_for("DOS PC connected", count=1)
+            run_checked(lnk + ["ls"])
+            col.wait_for("DOS PC connected", count=2)
+            connected = [line for line in col.snapshot() if "DOS PC connected" in line]
+            require_text(all(re.match(r"^\d\d:\d\d:\d\d  DOS PC connected \(\d+ baud\)$", line) for line in connected),
+                         f"session line format: {connected}")
+            require_text(col.count("DOS PC connected") == 2, f"one line per session, not per request: {connected}")
+
+            svr.send_signal(sig)
+            rc = wait_exit(svr, sig_name)
+            err = col.finish()
+            require_text(rc == 0, f"{sig_name}: exit status 0, got {rc}\n{err}")
+            stop_lines = [line for line in err.splitlines() if line.startswith("Stopped")]
+            require_text(len(stop_lines) == 1 and err.splitlines()[-1] == stop_lines[0],
+                         f"{sig_name}: exactly one stop line, last:\n{err}")
+            require_text(re.match(r"^Stopped after \d+ s - 2 sessions, \S+ \w+ read, \S+ \w+ written$", stop_lines[0]) is not None,
+                         f"{sig_name}: stop line format: {stop_lines[0]!r}")
+            require_text("error" not in err and "warning" not in err, f"{sig_name}: no errors:\n{err}")
+            host_file = share / dest
+            require_text(host_file.is_file() and host_file.read_bytes() == payload,
+                         f"{sig_name}: file written by put exists on the host after stop")
+        finally:
+            stop_server(svr)
+
+    # -v: connection details and a per-session summary are added.
+    svr, col, lnk = start("v", ["-v"])
+    try:
+        col.wait_for("Waiting for the DOS PC")
+        run_checked(lnk + ["get", "HELLO.TXT", "-o", str(tmp_path / "k_hello.out")])
+        col.wait_for("DOS PC connected")
+        svr.send_signal(signal.SIGINT)
+        wait_exit(svr, "-v SIGINT")
+        err = col.finish()
+        for needle in ("frame mode:", "idle timeout:", "link speed 115200 baud", "requests,", "Stopped after"):
+            require_text(needle in err, f"-v shows {needle!r}:\n{err}")
+    finally:
+        stop_server(svr)
+
+    # Same port used by a second server run: a Ctrl-C right after start still stops cleanly.
+    svr, col, lnk = start("early", [])
+    try:
+        col.wait_for("Waiting for the DOS PC")
+        svr.send_signal(signal.SIGINT)
+        rc = wait_exit(svr, "early SIGINT")
+        err = col.finish()
+        require_text(rc == 0 and "Stopped after" in err and "no DOS PC connected" in err,
+                     f"stop without any client: rc={rc}\n{err}")
+    finally:
+        stop_server(svr)
+
+    # A signal that was ignored on purpose (nohup) stays ignored.
+    pfx = tmp_path / "k_pipe_nohup"
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pfx), "--dir", str(share)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        preexec_fn=lambda: (_default_stop_signals(), signal.signal(signal.SIGHUP, signal.SIG_IGN)),
+    )
+    col = StderrCollector(svr)
+    try:
+        wait_for_fifos(pfx, svr)
+        col.wait_for("Waiting for the DOS PC")
+        svr.send_signal(signal.SIGHUP)
+        run_checked([str(openlnk), "--peer-pipe", str(pfx), "ls"])
+        require_text(svr.poll() is None, "SIGHUP ignored at start must stay ignored")
+        svr.send_signal(signal.SIGTERM)
+        require_text(wait_exit(svr, "nohup SIGTERM") == 0, "SIGTERM still stops it")
+    finally:
+        stop_server(svr)
+
+    test_server_lost_port(opensvr, tmp_path)
+    test_rcopy_interrupt(opensvr, tmp_path)
+    print("[Test M] PASSED")
+
+
+def test_server_lost_port(opensvr: Path, tmp_path: Path) -> None:
+    """A serial port that disappears ends the server with exit status 3 and no "Stopped" line."""
+    import pty
+
+    master, slave = pty.openpty()
+    share = tmp_path / "k_lost_share"
+    create_share_fixture(share)
+    svr = subprocess.Popen(
+        [str(opensvr), "--port", os.ttyname(slave), "--dir", str(share)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=_default_stop_signals,
+    )
+    col = StderrCollector(svr)
+    try:
+        col.wait_for("Waiting for the DOS PC")
+        os.close(master)
+        os.close(slave)
+        rc = wait_exit(svr, "lost port")
+        err = col.finish()
+        require_text(rc == 3, f"lost port: exit status 3, got {rc}\n{err}")
+        require_text("lost the connection to the serial port" in err, f"lost port: error text:\n{err}")
+        require_text("Stopped" not in err, f"lost port: no misleading stop line:\n{err}")
+    finally:
+        stop_server(svr)
+
+
+def test_rcopy_interrupt(opensvr: Path, tmp_path: Path) -> None:
+    """Ctrl-C during --rcopy aborts with a message and exit status 1 (nobody answers on the port)."""
+    import pty
+    import signal
+
+    master, slave = pty.openpty()
+    fxb = tmp_path / "k_FXB.COM"
+    fxb.write_bytes(bytes(200))
+    data = tmp_path / "k_rcopy.bin"
+    data.write_bytes(bytes(1000))
+    svr = subprocess.Popen(
+        [str(opensvr), "--port", os.ttyname(slave), "--rcopy", str(fxb), str(data)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=_default_stop_signals,
+    )
+    col = StderrCollector(svr)
+    try:
+        # Ready signal: the receiver upload has started, so the program is typing on the port.
+        ready, _, _ = select.select([master], [], [], 10.0)
+        require_text(bool(ready), "rcopy: no data arrived on the port within 10 s")
+        os.read(master, 1)
+        require_text(svr.poll() is None, "rcopy: still running while the DOS PC is silent")
+        svr.send_signal(signal.SIGINT)
+        rc = wait_exit(svr, "rcopy SIGINT")
+        err = col.finish()
+        require_text(rc == 1, f"rcopy interrupted: exit status 1, got {rc}\n{err}")
+        require_text("opensvr: error: interrupted" in err and "Stopped" not in err,
+                     f"rcopy interrupted: message:\n{err}")
+    finally:
+        stop_server(svr)
+        os.close(master)
+        os.close(slave)
+
+
+def require_text(cond: bool, what: str) -> None:
+    if not cond:
+        raise AssertionError(what)
+
+
 def run_cli_bytes_in(cmd: list[str], cwd: Path, *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(cmd, capture_output=True, timeout=CMD_TIMEOUT_S, cwd=cwd, input=input_bytes)
 
@@ -1728,6 +1975,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_cli_ls_info(opensvr, openlnk, tmp_path)
         test_cli_info_drives(opensvr, openlnk, tmp_path)
         test_cli_shell_absolute_paths(opensvr, openlnk, tmp_path)
+        test_server_start_stop(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:

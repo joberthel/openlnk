@@ -19,6 +19,7 @@
 #include "vfat_dir.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +157,8 @@ struct vfat_dir_drive {
     bool media_changed_pending;
     bool has_in_flight_writes;
     bool fp_dirty;              /* Sync changed the host since host_fingerprint was taken */
+    unsigned long warned_hidden;  /* last "entries hidden" count reported (warn again only on change) */
+    unsigned long warned_skipped; /* same for entries that do not fit */
     bool sync_collision;        /* DOS entry skipped this sync: host path occupied/unusable */
 };
 
@@ -240,6 +243,26 @@ static int vfat_host_kind(const char *path) {
 #endif
 }
 
+/* Warnings go to the handler installed with vfat_dir_set_warn_handler(), or to stderr. */
+static vfat_dir_warn_fn g_warn_handler = NULL;
+
+void vfat_dir_set_warn_handler(vfat_dir_warn_fn fn) {
+    g_warn_handler = fn;
+}
+
+static void vfat_warn(const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (g_warn_handler != NULL) {
+        g_warn_handler(msg);
+    } else {
+        fprintf(stderr, "opensvr: warning: %s\n", msg);
+    }
+}
+
 /* Warn (stderr) once per path about a DOS entry that cannot be synced because the host
  * path is occupied (symlink, untracked entry) or unusable. Bounded: after 16 distinct paths
  * a single "suppressed" notice is printed and further warnings are dropped. */
@@ -256,16 +279,15 @@ static void vfat_warn_collision(const char *host_path) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: warning: further host path collision warnings suppressed\n");
+            vfat_warn("more files from the DOS PC were not saved because of name clashes in the shared folder; not listing the rest");
         }
         return;
     }
     snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
     seen_count += 1U;
-    fprintf(stderr,
-            "opensvr: warning: DOS entry for '%s' not synced: host path is occupied (symlink or host-created entry) "
-            "or cannot be created; it will be replaced by the host view\n",
-            host_path);
+    vfat_warn("'%s' from the DOS PC was not saved: a file or link with that name already exists "
+              "in the shared folder (the folder's version is shown again)",
+              host_path);
 }
 
 /* Bounded warning (16 distinct paths, then one notice) for a DOS file that could not be written to the host. */
@@ -282,13 +304,13 @@ static void vfat_warn_write_failed(const char *host_path) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: warning: further host write failure warnings suppressed\n");
+            vfat_warn("more files from the DOS PC could not be saved to the shared folder; not listing the rest");
         }
         return;
     }
     snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
     seen_count += 1U;
-    fprintf(stderr, "opensvr: warning: could not write DOS file to host path '%s'\n", host_path);
+    vfat_warn("could not save '%s' from the DOS PC to the shared folder", host_path);
 }
 
 static FILE *vfat_open_new_tmp(const char *tmp_path) {
@@ -725,14 +747,14 @@ static void vfat_warn_bad_name(const char *dos) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: warning: further unsupported DOS name warnings suppressed\n");
+            vfat_warn("more DOS file names cannot be saved to the shared folder; not listing the rest");
         }
         return;
     }
     memcpy(seen[seen_count], shown, k + 1U);
     seen_count += 1U;
-    fprintf(stderr, "opensvr: warning: DOS entry '%s' not synced: name is not portable to the host "
-                    "(reserved, special or non-ASCII character)\n", shown);
+    vfat_warn("'%s' from the DOS PC was not saved: the name cannot be used on this computer "
+              "(reserved name or special character)", shown);
 }
 
 static bool vfat_safe_dos_component(const char *comp) {
@@ -1168,10 +1190,14 @@ static uint16_t vfat_populate_dir(
         dir_buf = drv->root_dir;
         max_entries = VFAT_ROOT_ENTRIES;
         if (count > (VFAT_ROOT_ENTRIES - 1U)) {
-            fprintf(stderr,
-                    "opensvr: warning: '%s': the FAT16 root directory holds 511 entries; "
-                    "%lu entries are not visible to DOS\n",
-                    drv->root_path, (unsigned long)(count - (VFAT_ROOT_ENTRIES - 1U)));
+            /* Repeat only when the number of hidden entries changes (the folder is rescanned often). */
+            unsigned long hidden = (unsigned long)(count - (VFAT_ROOT_ENTRIES - 1U));
+            if (hidden != drv->warned_hidden) {
+                vfat_warn("'%s': DOS can list at most 511 entries in the top folder; "
+                          "%lu entries are hidden from the DOS PC",
+                          drv->root_path, hidden);
+            }
+            drv->warned_hidden = hidden;
         }
         /* Slot 0: Volume Label entry */
         memset(&dir_buf[0], 0, 32U);
@@ -1390,11 +1416,14 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
     /* Populate directory tree & file cluster chains */
     (void)vfat_populate_dir(drv, drv->root_path, "", 0U, true, 0U);
     if (drv->skipped_entries > 0U) {
-        fprintf(stderr,
-                "opensvr: warning: '%s': %lu entries (%lu MiB) do not fit into the virtual FAT16 drive "
-                "and are not visible to DOS\n",
-                drv->root_path, (unsigned long)drv->skipped_entries,
-                (unsigned long)(drv->skipped_bytes >> 20));
+        /* Repeat only when the amount changes (the folder is rescanned often). */
+        unsigned long skipped = (unsigned long)drv->skipped_entries;
+        if (skipped != drv->warned_skipped) {
+            vfat_warn("'%s': %lu entries (%lu MB) do not fit on the shared drive "
+                      "and are hidden from the DOS PC",
+                      drv->root_path, skipped, (unsigned long)(drv->skipped_bytes >> 20));
+        }
+        drv->warned_skipped = skipped;
     }
 
     /* Build authentic MS-DOS 6.22 FAT16 VBR at sector 0 */

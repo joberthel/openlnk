@@ -137,7 +137,7 @@ opensvr --port /dev/ttyUSB0 --dir ~/dos_share --label MYSHARE
 # Share a disk image (raw FAT12/FAT16 .img or fixed-size .vhd)
 opensvr --port /dev/ttyUSB0 --image games.vhd
 
-# Several drives with fixed letters, write-protected
+# Several drives with fixed server letters (C: and D:), write-protected
 opensvr --port /dev/ttyUSB0 --drive C:~/dos_share --drive D:tools.img --read-only
 
 # Catch DOS print jobs (LPT1) in a file, or print them to the terminal with "-"
@@ -152,7 +152,7 @@ opensvr.exe --port COM3 --dir C:\dos_share
 | `--port <device>` | Serial port (`/dev/ttyUSB0`, `/dev/cu.usbserial-*`, `COM3`, ...) |
 | `--dir <folder>` | Share a folder as a virtual FAT16 drive |
 | `--image <file>` | Share a raw `.img` (FAT12/FAT16) or a fixed-size `.vhd` |
-| `--drive <L>:<path>` | Share a folder or image under a specific drive letter (can be repeated) |
+| `--drive <L>:<path>` | Share a folder or image as server drive `<L>:` (the letter `openlnk` uses; on the DOS PC it sets the order; can be repeated) |
 | `--label <name>` | Volume label for `--dir` shares (up to 11 characters) |
 | `--read-only` | Write-protect all shared drives |
 | `--lpt1` / `--lpt2` / `--lpt3 <file\|->` | Redirect a DOS printer port to a file or to the terminal |
@@ -173,6 +173,23 @@ Advanced options, for developers and testing (also listed in `opensvr --help`):
 | `--burst` | Accept data without byte-by-byte echo (faster on good links) |
 | `--pace-us <us>` | Wait this many microseconds after each byte sent, in pipe mode (default `0`) |
 | `--self-test` | Run the built-in self-test and exit |
+
+**What you see while it runs.** `opensvr` first lists what it shares, then prints one line per DOS PC connection with the local time (it does not log individual requests):
+
+```
+opensvr 0.3.2 - sharing 2 drives on /dev/ttyUSB0 (up to 115200 baud)
+  A:  ~/dos_share  folder, 31.3 MB, read-write
+  B:  games.img    disk image, 1.4 MB, read-only
+  openlnk and INTERLNK use these letters; on the DOS PC, OPENLNK.SYS gives the drives its next free letters in this order.
+  LPT1 -> print.txt
+Waiting for the DOS PC... (press Ctrl-C to stop)
+14:02:11  DOS PC connected (115200 baud)
+14:09:40  DOS PC idle for a while; link back to 9600 baud
+```
+
+The letters shown are the server drive letters: shares get `A:`, `B:`, ... in the order given, or the letter you set with `--drive`. `openlnk` and `INTERLNK` use these letters. On the DOS PC, `OPENLNK.SYS` gives the drives its own next free letters, in the same order. `-q` prints nothing at all (errors and warnings still appear), `-v` adds details such as the frame mode, idle timeout and speed changes plus a short summary per session. The server keeps running between DOS sessions, so you can reboot or reconnect the DOS PC at any time. Problems while saving DOS changes to a `--dir` folder (name clashes, unusable names, files that do not fit) are reported as warnings, a limited number of each kind.
+
+**Stopping.** Press Ctrl-C (also Ctrl-Break or closing the window on Windows; `SIGTERM` and `SIGHUP` on Linux and macOS; when started with `nohup`, `SIGHUP` stays ignored). `opensvr` drops the request it is working on, saves everything the DOS PC changed in `--dir` folders to the host folder, closes the printer files and the serial port, and prints one line, for example `Stopped after 1 h 12 min - 3 sessions, 2.1 MB read, 340 KB written`. Everything the DOS PC has finished writing is saved on a normal stop. A second Ctrl-C during that last step quits immediately (unsaved changes may then be lost). Exit status is `0` after a stop you asked for, and `3` if the serial port disappeared (for example the USB adapter was unplugged; no "Stopped" line is printed then, only the error). Pressing Ctrl-C during `--rcopy` aborts the copy with an error message and exit status `1`; the DOS PC may then need a reset.
 
 **Limits of `--dir` shares:** the folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond that are not visible to DOS, and the FAT16 root directory holds 511 entries (subfolders can have any number). `opensvr` prints a warning when something is left out. File names are mapped to 8.3 names (long names get unique `NAME~1.EXT`-style names). DOS-created names with characters above 0x7F are assumed to be CP437 and stored as UTF-8 on the host (skipped on Windows hosts); names with special characters (`: * ? " < > |`, control characters, leading `.`) or reserved device names (`CON`, `NUL`, `COM1`, ...) are not synced.
 

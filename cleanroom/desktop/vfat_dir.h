@@ -29,6 +29,15 @@ extern "C" {
 typedef struct vfat_dir_drive vfat_dir_drive_t;
 
 /**
+ * Receiver for host-sync warnings (collisions, skipped files, unusable names):
+ * one plain-text message without prefix or newline. Without a handler the
+ * messages are written to stderr as "opensvr: warning: <message>". Each kind of
+ * warning is bounded (a limited number of distinct paths, then one notice).
+ */
+typedef void (*vfat_dir_warn_fn)(const char *message);
+void vfat_dir_set_warn_handler(vfat_dir_warn_fn fn);
+
+/**
  * Open and index a host directory as a Virtual FAT16 drive.
  * Returns NULL on failure (or on non-POSIX platforms).
  */
