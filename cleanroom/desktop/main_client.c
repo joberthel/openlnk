@@ -2990,6 +2990,82 @@ static void shell_chdir(olnk_client_t *cli, shell_state_t *sh, const char *arg) 
     sh->unit = unit;
 }
 
+#if !defined(_WIN32)
+/* The shell reads stdin with read() into its own buffer instead of stdio.
+ * select() only sees the kernel buffer, so a stdio read-ahead would hide
+ * commands that arrived in one write (e.g. from a pipe that stays open). */
+enum { SHELL_LINE_OK = 1, SHELL_LINE_EOF = 0, SHELL_LINE_LOST = -1 };
+static char s_in_buf[512];
+static size_t s_in_len;
+static int s_in_eof;
+
+static int shell_take_line(char *line, size_t size) {
+    size_t n = 0U;
+    size_t i;
+    size_t lim = (s_in_len < (size - 1U)) ? s_in_len : (size - 1U);
+
+    for (i = 0U; i < lim; i++) {
+        if (s_in_buf[i] == '\n') {
+            n = i + 1U;
+            break;
+        }
+    }
+    if (n == 0U) {
+        if (s_in_len >= (size - 1U)) {
+            n = size - 1U; /* over-long line: hand it over in pieces */
+        } else if (s_in_eof && (s_in_len > 0U)) {
+            n = s_in_len;  /* last line without newline */
+        } else {
+            return 0;
+        }
+    }
+    memcpy(line, s_in_buf, n);
+    line[n] = '\0';
+    s_in_len -= n;
+    memmove(s_in_buf, s_in_buf + n, s_in_len);
+    return 1;
+}
+
+/* Returns SHELL_LINE_OK with a line, SHELL_LINE_EOF (also on stop request or
+ * read error) or SHELL_LINE_LOST when the keepalive got no answer. */
+static int shell_wait_line(olnk_client_t *cli, char *line, size_t size) {
+    for (;;) {
+        fd_set rfds;
+        struct timeval tv;
+        int rc;
+
+        if (shell_take_line(line, size)) {
+            return SHELL_LINE_OK;
+        }
+        if (s_in_eof || g_stop_requested) {
+            return SHELL_LINE_EOF;
+        }
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000; /* 100 ms keepalive cadence while idle */
+        rc = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+        if (rc > 0) {
+            ssize_t r = read(STDIN_FILENO, s_in_buf + s_in_len, sizeof(s_in_buf) - s_in_len);
+            if (r > 0) {
+                s_in_len += (size_t)r;
+            } else if ((r < 0) && ((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+                continue;
+            } else {
+                s_in_eof = 1;
+            }
+            continue;
+        }
+        if ((rc < 0) && (errno != EINTR)) {
+            return SHELL_LINE_EOF;
+        }
+        if (olnk_client_keepalive(cli) == OLNK_ERR_DISCONNECTED) {
+            return SHELL_LINE_LOST;
+        }
+    }
+}
+#endif
+
 static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
     char line[256];
     static shell_state_t sh;
@@ -3009,6 +3085,7 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
             return crc; /* the connection is gone: nothing more to do */
         }
         /* The prompt is not data: keep stdout clean for `openlnk shell > out`. */
+        fflush(stdout); /* results must reach a pipe reader before we wait for input */
         fprintf(stderr, "openlnk %c:\\%s> ", (char)('A' + (char)sh.unit), sh.cwd[sh.unit]);
         fflush(stderr);
 
@@ -3035,37 +3112,25 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
             }
         }
 #else
-        for (;;) {
-            fd_set rfds;
-            struct timeval tv;
-            int rc;
-
-            if (g_stop_requested) {
-                return 0;
-            }
-            FD_ZERO(&rfds);
-            FD_SET(STDIN_FILENO, &rfds);
-            tv.tv_sec = 0;
-            tv.tv_usec = 100000; /* 100 ms keepalive cadence while idle */
-            rc = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
-            if (rc > 0) {
-                break;
-            }
-            if ((rc < 0) && (errno != EINTR)) {
-                return 0;
-            }
-            if (olnk_client_keepalive(cli) == OLNK_ERR_DISCONNECTED) {
+        {
+            int wr = shell_wait_line(cli, line, sizeof(line));
+            if (wr == SHELL_LINE_LOST) {
                 fputc('\n', stderr);
                 cli_error_code(CLI_EXIT_CONNECT, "connection lost (no answer to keepalive)");
                 cli_hint("check the cable and that opensvr (or INTERSVR) is still running");
                 return (int)CLI_EXIT_CONNECT;
             }
+            if (wr != SHELL_LINE_OK) {
+                return 0; /* EOF, read error or stop request */
+            }
         }
 #endif
 
+#if defined(_WIN32)
         if (fgets(line, (int)sizeof(line), stdin) == NULL) {
             break;
         }
+#endif
         cli_reset();
         {
             char *cmd = strtok(line, " \t\r\n");

@@ -936,6 +936,58 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
             shell.wait(timeout=PROC_STOP_TIMEOUT_S)
         stop_server(svr)
 
+    # Several commands in ONE write on a pipe that stays open must all run
+    # (no stdio read-ahead hiding them from select()).
+    for burst_name, burst_input, burst_needles in (
+        ("burst", b"ls\ncat HELLO.TXT\n", ("SUBDIR", "Native E2E test")),
+        ("single", b"ls\n", ("SUBDIR",)),  # output must be flushed before waiting for input
+    ):
+        burst_pipe = tmp_path / f"{burst_name}_pipe"
+        burst_share = tmp_path / f"{burst_name}_share"
+        create_share_fixture(burst_share)
+        svr = subprocess.Popen(
+            [str(opensvr), "--pipe", str(burst_pipe), "--dir", str(burst_share)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        shell = None
+        try:
+            wait_for_fifos(burst_pipe, svr)
+            shell = subprocess.Popen(
+                [str(openlnk), "--peer-pipe", str(burst_pipe), "shell"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert shell.stdin is not None and shell.stdout is not None
+            os.write(shell.stdin.fileno(), burst_input)
+            deadline = time.monotonic() + CMD_TIMEOUT_S
+            out = ""
+            while any(n not in out for n in burst_needles):
+                if time.monotonic() > deadline or shell.poll() is not None:
+                    raise AssertionError(f"batched shell commands did not all run:\n{out}")
+                ready, _, _ = select.select([shell.stdout], [], [], 0.2)
+                if ready:
+                    chunk = os.read(shell.stdout.fileno(), 4096)
+                    if not chunk:
+                        raise AssertionError(f"shell closed stdout early:\n{out}")
+                    out += chunk.decode(errors="replace")
+            os.write(shell.stdin.fileno(), b"quit\n")
+            try:
+                shell.wait(timeout=CMD_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("shell did not exit after 'quit'")
+            if shell.returncode != 0:
+                raise AssertionError(f"shell exit code {shell.returncode} after batched commands")
+        finally:
+            if shell is not None and shell.poll() is None:
+                shell.kill()
+                shell.wait(timeout=PROC_STOP_TIMEOUT_S)
+            stop_server(svr)
+
+
     # Nobody answers on the pipe: exit 3 with a hint about the other computer.
     lonely = tmp_path / "lonely_pipe"
     res = run_cli([str(openlnk), "--peer-pipe", str(lonely), "--retries", "2", "info"])
