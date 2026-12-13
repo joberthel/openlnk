@@ -31,7 +31,7 @@ typedef enum {
 #define CLI_EXIT_STATUS_HELP \
     "Exit status:\n" \
     "  0  success\n" \
-    "  1  failure (transfer or I/O error, error reported by the other side)\n" \
+    "  1  failure (transfer or I/O error, file exists, error from the other side)\n" \
     "  2  usage error (unknown option or command, missing or invalid argument)\n" \
     "  3  cannot connect (port cannot be opened, no answer, connection lost)\n" \
     "  4  not found (file or directory does not exist)\n"

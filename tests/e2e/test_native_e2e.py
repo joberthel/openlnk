@@ -627,7 +627,7 @@ HELP_JARGON = ("clean-room", "libopenlnk", "zero-alloc", "Phase A", "Echo-Paced"
 HELP_SECTIONS = ("Usage:", "Options:", "Examples:", "Advanced options", "Exit status:")
 # Every option the parsers accept (besides the shared -q/-v/--color, which are checked too).
 OPENLNK_OPTIONS = (
-    "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "--in", "--lba", "--start", "--count",
+    "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "-f", "--force", "--in", "--lba", "--start", "--count",
     "--verify", "--pipe", "--peer-pipe", "--burst", "--pace-us", "--retries", "--self-test",
     "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
 )
@@ -717,7 +717,7 @@ def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
         if outputs[0] != outputs[1]:
             raise AssertionError(f"openlnk {cmd} --help and 'help {cmd}' differ")
     res = run_cli([str(openlnk), "get", "--help"])
-    for needle in ("Usage: openlnk [options] get <remote-file>", "Examples:", "-o"):
+    for needle in ("Usage: openlnk [options] get [-f] <remote-file>", "Examples:", "-o"):
         if needle not in res.stdout:
             raise AssertionError(f"openlnk get --help lacks '{needle}':\n{res.stdout}")
     res = run_cli([str(openlnk), "dir", "--help"])
@@ -871,7 +871,7 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
         res = run_cli(lnk + ["shell"], input_text="help\nhelp get\nhelp nosuch\nquit\n")
         if res.returncode != 0:
             raise AssertionError(f"shell help exit code {res.returncode}\n{res.stdout}\n{res.stderr}")
-        for needle in ("Commands:", "mkdir", "Usage: get <remote-file> <local-file>", "Examples:"):
+        for needle in ("Commands:", "mkdir", "Usage: get [-f] <remote-file> [<local>]", "Examples:"):
             if needle not in res.stdout:
                 raise AssertionError(f"shell help stdout lacks '{needle}':\n{res.stdout}")
         if "openlnk: error: unknown command 'nosuch'" not in res.stderr:
@@ -1263,7 +1263,7 @@ def test_cli_progress(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
                 master, slave = pty.openpty()
                 data = b""
                 try:
-                    proc = subprocess.Popen(lnk + flag + ["get", "SUBDIR/NESTED.BIN", "-o", str(out_file)],
+                    proc = subprocess.Popen(lnk + flag + ["get", "-f", "SUBDIR/NESTED.BIN", "-o", str(out_file)],
                                             stdout=subprocess.PIPE, stderr=slave, env=env_off)
                     deadline = time.monotonic() + CMD_TIMEOUT_S
                     while time.monotonic() < deadline:
@@ -1284,6 +1284,269 @@ def test_cli_progress(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     print("[Test H] PASSED")
 
 
+def run_in(cmd: list[str], cwd: Path, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a command with the given working directory (text mode)."""
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT_S, input=input_text, cwd=cwd)
+
+
+def test_cli_get_put(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test I: get/put argument rules, identical on the command line and in the shell."""
+    print("[Test I] Consistent get/put (command line and shell)...")
+    pipe_prefix = tmp_path / "xfer_pipe"
+    share_dir = tmp_path / "xfer_share"
+    hello_bytes, nested_bytes = create_share_fixture(share_dir)
+    (share_dir / "OTHER.TXT").write_bytes(b"other\r\n")
+    (share_dir / "-DASH.TXT").write_bytes(b"dash")
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        work = tmp_path / "xfer_work"
+        work.mkdir()
+        src = work / "src"
+        src.mkdir()
+
+        # --- get without a local name: file in the current folder, same name -----
+        cwd = work / "c1"
+        cwd.mkdir()
+        res = run_in(lnk + ["get", "HELLO.TXT"], cwd)
+        require(res.returncode == 0 and res.stdout == "" and (cwd / "HELLO.TXT").read_bytes() == hello_bytes,
+                "get without local: file named after the remote file in cwd", res)
+        require(res.stderr.startswith("Downloaded HELLO.TXT (") and "to HELLO.TXT" in res.stderr,
+                "get without local: result line", res)
+        require([p.name for p in cwd.iterdir()] == ["HELLO.TXT"], "get: no temporary file left behind", res)
+        # Lower-case request, name as stored on the DOS side; nested path uses the last component.
+        res = run_in(lnk + ["get", "subdir/nested.bin"], cwd)
+        require(res.returncode == 0 and (cwd / "NESTED.BIN").read_bytes() == nested_bytes,
+                "get subdir/nested.bin: stored (upper-case) name in cwd", res)
+
+        # --- onto an existing file: refused without -f, replaced with -f ----------
+        (cwd / "HELLO.TXT").write_bytes(b"precious")
+        res = run_in(lnk + ["get", "HELLO.TXT"], cwd)
+        expect_failure("get onto existing file", res, 1, "openlnk", "'HELLO.TXT' already exists",
+                       hint="use -f to overwrite")
+        require((cwd / "HELLO.TXT").read_bytes() == b"precious", "existing file must stay unchanged", res)
+        res = run_in(lnk + ["get", "HELLO.TXT", "other.out"], cwd)
+        require(res.returncode == 0, "get to explicit new name", res)
+        res = run_in(lnk + ["get", "HELLO.TXT", "other.out"], cwd)
+        expect_failure("get onto existing explicit file", res, 1, "openlnk", "'other.out' already exists",
+                       hint="-f")
+        res = run_in(lnk + ["get", "-f", "HELLO.TXT"], cwd)
+        require(res.returncode == 0 and (cwd / "HELLO.TXT").read_bytes() == hello_bytes,
+                "get -f replaces the file", res)
+        res = run_in(lnk + ["get", "HELLO.TXT", "--force"], cwd)
+        require(res.returncode == 0, "--force after the arguments", res)
+        # A failed get with -f must not touch the existing file.
+        (cwd / "HELLO.TXT").write_bytes(b"precious")
+        res = run_in(lnk + ["get", "-f", "NOPE.TXT", "HELLO.TXT"], cwd)
+        expect_failure("get -f of a missing remote file", res, 4, "openlnk", "file not found: NOPE.TXT")
+        require((cwd / "HELLO.TXT").read_bytes() == b"precious", "failed get -f keeps the old file", res)
+
+        # -f keeps the permissions of the replaced file; a symlink is replaced, not written through.
+        (cwd / "HELLO.TXT").chmod(0o640)
+        res = run_in(lnk + ["get", "-f", "HELLO.TXT"], cwd)
+        require(res.returncode == 0 and ((cwd / "HELLO.TXT").stat().st_mode & 0o777) == 0o640,
+                "get -f keeps the file mode", res)
+        (cwd / "victim.txt").write_bytes(b"untouched")
+        (cwd / "link.txt").symlink_to("victim.txt")
+        res = run_in(lnk + ["get", "-f", "HELLO.TXT", "link.txt"], cwd)
+        require(res.returncode == 0 and (cwd / "victim.txt").read_bytes() == b"untouched"
+                and not (cwd / "link.txt").is_symlink() and (cwd / "link.txt").read_bytes() == hello_bytes,
+                "get -f replaces a symlink instead of writing through it", res)
+        (cwd / "link.txt").unlink()
+        (cwd / "victim.txt").unlink()
+
+        # --- missing remote: exit 4 and nothing created ---------------------------
+        cwd2 = work / "c2"
+        cwd2.mkdir()
+        res = run_in(lnk + ["get", "NOPE.TXT"], cwd2)
+        expect_failure("get missing remote", res, 4, "openlnk", "file not found: NOPE.TXT")
+        require(list(cwd2.iterdir()) == [], "failed get created a file", res)
+        res = run_in(lnk + ["get", "NOPE.TXT", "x.out"], cwd2)
+        require(res.returncode == 4 and list(cwd2.iterdir()) == [], "failed get with a name created a file", res)
+
+        # --- into a folder ----------------------------------------------------------
+        (cwd2 / "dl").mkdir()
+        res = run_in(lnk + ["get", "HELLO.TXT", "dl"], cwd2)
+        require(res.returncode == 0 and (cwd2 / "dl" / "HELLO.TXT").read_bytes() == hello_bytes,
+                "get into an existing folder", res)
+        res = run_in(lnk + ["get", "OTHER.TXT", "dl/"], cwd2)
+        require(res.returncode == 0 and (cwd2 / "dl" / "OTHER.TXT").read_bytes() == b"other\r\n",
+                "get into folder/", res)
+        res = run_in(lnk + ["get", "OTHER.TXT", "dl"], cwd2)
+        expect_failure("get into folder over existing file", res, 1, "openlnk", "'", hint="-f")
+        res = run_in(lnk + ["get", "OTHER.TXT", "nodir/"], cwd2)
+        expect_failure("get into missing folder", res, 4, "openlnk", "folder not found: nodir/")
+        res = run_in(lnk + ["get", "HELLO.TXT", "-o", "dl2/"], cwd2)
+        require(res.returncode == 4 and not (cwd2 / "dl2").exists(), "-o into missing folder", res)
+        res = run_in(lnk + ["get", "HELLO.TXT", "-o", "viaopt.txt"], cwd2)
+        require(res.returncode == 0 and (cwd2 / "viaopt.txt").read_bytes() == hello_bytes, "-o still works", res)
+        res = run_in(lnk + ["get", "--out", "viaopt2.txt", "HELLO.TXT"], cwd2)
+        require(res.returncode == 0 and (cwd2 / "viaopt2.txt").read_bytes() == hello_bytes,
+                "--out before the remote name", res)
+        res = run_in(lnk + ["get", "HELLO.TXT", "a.txt", "-o", "b.txt"], cwd2)
+        expect_failure("get with local twice", res, 2, "openlnk", "give the local name either", hint="get --help")
+
+        # --- argument checks (exit 2, before connecting) ------------------------------
+        res = run_in(lnk + ["get", "HELLO.TXT", ""], cwd2)
+        expect_failure("get with empty local name", res, 2, "openlnk", "the local name is empty", hint="get --help")
+        res = run_in(lnk + ["get", "HELLO.TXT", "-o", "a", "-o", "b"], cwd2)
+        expect_failure("get -o twice", res, 2, "openlnk", "option '-o' given more than once", hint="--help")
+        for cmd in (["-f", "ls"], ["info", "--force"], ["cat", "-f", "HELLO.TXT"]):
+            res = run_in(lnk + cmd, cwd2)
+            expect_failure(f"-f with {cmd}", res, 2, "openlnk", "option -f/--force only applies to get and put",
+                           hint="--help")
+        res = run_in(lnk + ["get", "--", "-DASH.TXT"], cwd2)
+        require(res.returncode == 0 and (cwd2 / "-DASH.TXT").read_bytes() == b"dash",
+                "get -- -DASH.TXT: '--' ends the options", res)
+        res = run_in(lnk + ["get", "-DASH.TXT"], cwd2)
+        expect_failure("get -DASH.TXT without --", res, 2, "openlnk", "unknown option '-DASH.TXT'", hint="--help")
+        (cwd2 / "-DASH.TXT").unlink()
+
+        # --- to stdout: '-' ---------------------------------------------------------
+        for args in (["get", "SUBDIR/NESTED.BIN", "-"], ["get", "SUBDIR/NESTED.BIN", "-o", "-"],
+                     ["cat", "SUBDIR/NESTED.BIN"]):
+            before = sorted(p.name for p in cwd2.iterdir())
+            res = run_cli_bytes_in(lnk + args, cwd2)
+            require(res.returncode == 0 and res.stdout == nested_bytes and res.stderr == b""
+                    and sorted(p.name for p in cwd2.iterdir()) == before,
+                    f"{args}: stdout byte-exact, no file", res)
+
+        # --- put without a remote name: upper-case 8.3 name in the root --------------
+        (src / "notes.txt").write_bytes(b"my notes\r\n")
+        res = run_in(lnk + ["put", str(src / "notes.txt")], work)
+        require(res.returncode == 0 and (share_dir / "NOTES.TXT").read_bytes() == b"my notes\r\n",
+                "put without remote: NOTES.TXT in the root", res)
+        require(res.stderr.startswith("Uploaded ") and res.stderr.rstrip().endswith("to A:\\NOTES.TXT"),
+                "put without remote: result line", res)
+        res = run_in(lnk + ["cat", "NOTES.TXT"], work)
+        require(res.stdout == "my notes\n", "put: file readable back", res)
+
+        # --- put onto an existing remote file ------------------------------------------
+        (src / "notes.txt").write_bytes(b"second version")
+        res = run_in(lnk + ["put", str(src / "notes.txt")], work)
+        expect_failure("put onto existing remote file", res, 1, "openlnk", "'NOTES.TXT' already exists",
+                       hint="use -f to overwrite")
+        require((share_dir / "NOTES.TXT").read_bytes() == b"my notes\r\n", "remote file unchanged", res)
+        res = run_in(lnk + ["put", "-f", str(src / "notes.txt")], work)
+        require(res.returncode == 0 and (share_dir / "NOTES.TXT").read_bytes() == b"second version",
+                "put -f replaces the remote file", res)
+        res = run_in(lnk + ["put", str(src / "notes.txt"), "NOTES.TXT", "--force"], work)
+        require(res.returncode == 0, "put NAME --force", res)
+        res = run_in(lnk + ["put", str(src / "notes.txt"), "NOTES.TXT"], work)
+        expect_failure("put onto existing named remote", res, 1, "openlnk", "'NOTES.TXT' already exists",
+                       hint="-f")
+
+        # --- names that are not 8.3: exit 2, never mangled --------------------------------
+        for bad in ("longfilename.txt", "two.dots.txt", "my file.txt", "x.long"):
+            (src / bad).write_bytes(b"x")
+            res = run_in(lnk + ["put", str(src / bad)], work)
+            expect_failure(f"put {bad} without remote", res, 2, "openlnk", f"'{bad}' is not a valid DOS file name",
+                           hint="give a remote name")
+        require(sorted(p.name for p in share_dir.iterdir() if p.is_file())
+                == ["-DASH.TXT", "HELLO.TXT", "NOTES.TXT", "OTHER.TXT"], "nothing mangled was uploaded", res)
+        res = run_in(lnk + ["put", str(src / "longfilename.txt"), "LONGFILE.TXT"], work)
+        require(res.returncode == 0 and (share_dir / "LONGFILE.TXT").read_bytes() == b"x",
+                "put with explicit remote name", res)
+        res = run_in(lnk + ["put", str(src / "nosuch.txt")], work)
+        expect_failure("put missing local", res, 4, "openlnk", "local file not found")
+        (work / "somedir").mkdir()
+        res = run_in(lnk + ["put", "somedir"], work)
+        expect_failure("put of a local folder", res, 2, "openlnk", "'somedir' is a folder", hint="single files")
+        res = run_in(lnk + ["put"], work)
+        expect_failure("put without arguments", res, 2, "openlnk", "put needs a local file", hint="put --help")
+
+        # --- put into a remote folder -----------------------------------------------------
+        run_checked(lnk + ["mkdir", "UPDIR"])
+        res = run_in(lnk + ["put", str(src / "notes.txt"), "UPDIR"], work)
+        require(res.returncode == 0 and (share_dir / "UPDIR" / "NOTES.TXT").read_bytes() == b"second version",
+                "put into an existing remote folder", res)
+        require(res.stderr.rstrip().endswith("to A:\\UPDIR\\NOTES.TXT"), "put into folder: result line", res)
+        res = run_in(lnk + ["put", str(src / "notes.txt"), "UPDIR"], work)
+        expect_failure("put into folder over existing file", res, 1, "openlnk", "'UPDIR\\NOTES.TXT' already exists",
+                       hint="-f")
+        res = run_in(lnk + ["put", "-f", str(src / "notes.txt"), "UPDIR/"], work)
+        require(res.returncode == 0, "put -f into folder/", res)
+        (src / "other.dat").write_bytes(b"d")
+        res = run_in(lnk + ["put", str(src / "other.dat"), "UPDIR\\"], work)
+        require(res.returncode == 0 and (share_dir / "UPDIR" / "OTHER.DAT").is_file(), "put into UPDIR\\", res)
+        res = run_in(lnk + ["put", str(src / "other.dat"), "NODIR/"], work)
+        expect_failure("put into missing folder/", res, 4, "openlnk", "folder not found: NODIR/")
+        res = run_in(lnk + ["put", str(src / "longfilename.txt"), "UPDIR"], work)
+        expect_failure("put long name into folder", res, 2, "openlnk", "'longfilename.txt' is not a valid DOS file name",
+                       hint="explicitly")
+        # Legacy forms still work.
+        res = run_in(lnk + ["put", "--in", str(src / "other.dat"), "LEGACY.DAT"], work)
+        require(res.returncode == 0 and (share_dir / "LEGACY.DAT").is_file(), "legacy put --in", res)
+        res = run_in(lnk + ["put", str(src / "other.dat"), "-o", "LEGACY2.DAT"], work)
+        require(res.returncode == 0 and (share_dir / "LEGACY2.DAT").is_file(), "legacy put -o", res)
+
+        # --- the same rules in the shell ---------------------------------------------------
+        cwd3 = work / "c3"
+        cwd3.mkdir()
+        (cwd3 / "shell.txt").write_bytes(b"from the shell")
+        script = (
+            "get HELLO.TXT\n"                    # default name in cwd
+            "get HELLO.TXT\n"                    # conflict
+            "get -f HELLO.TXT\n"                 # forced
+            "get HELLO.TXT copy.txt\n"
+            "get HELLO.TXT dl/\n"                # folder missing
+            "get NOPE.TXT\n"                     # missing remote
+            "get\n"
+            "put shell.txt\n"                    # SHELL.TXT in the root
+            "put shell.txt\n"                    # conflict
+            "put -f shell.txt\n"
+            "put shell.txt UPDIR\n"              # into a folder
+            "cd UPDIR\n"
+            "put shell.txt SH2.TXT\n"            # relative to the current folder
+            "put -f shell.txt\n"                 # current folder, default name
+            "put shell.txt ..\n"                 # conflict with SHELL.TXT in the root? (folder '..' = root)
+            "quit\n"
+        )
+        res = run_in(lnk + ["shell"], cwd3, input_text=script)
+        require(res.returncode == 0, "shell exit code", res)
+        err = res.stderr
+        require((cwd3 / "HELLO.TXT").read_bytes() == hello_bytes and (cwd3 / "copy.txt").read_bytes() == hello_bytes,
+                "shell get: default and explicit names", res)
+        for needle in ("openlnk: error: 'HELLO.TXT' already exists", "openlnk: hint: use -f to overwrite",
+                       "openlnk: error: file not found: NOPE.TXT", "openlnk: error: get needs a remote path",
+                       "Uploaded shell.txt",
+                       "openlnk: error: 'SHELL.TXT' already exists on the DOS PC"):
+            require(needle in err, f"shell stderr lacks '{needle}'", res)
+        require("openlnk: error: folder not found: dl/" in err, "shell get into a missing folder", res)
+        require((share_dir / "SHELL.TXT").read_bytes() == b"from the shell", "shell put: root", res)
+        require((share_dir / "UPDIR" / "SHELL.TXT").read_bytes() == b"from the shell"
+                and (share_dir / "UPDIR" / "SH2.TXT").is_file(), "shell put: folder and current folder", res)
+        require(not (cwd3 / "dl").exists() and sorted(p.name for p in cwd3.iterdir())
+                == ["HELLO.TXT", "copy.txt", "shell.txt"], "shell get left stray files", res)
+        require("type 'help get' for usage" in err, "shell usage hint", res)
+
+        # Shell: 8.3 rule and '-' (stdout).
+        (cwd3 / "waytoolongname.txt").write_bytes(b"x")
+        res = run_in(lnk + ["shell"], cwd3, input_text="put waytoolongname.txt\nquit\n")
+        require("openlnk: error: 'waytoolongname.txt' is not a valid DOS file name" in res.stderr
+                and "openlnk: hint: give a remote name explicitly" in res.stderr,
+                "shell put with a long name", res)
+        res = run_cli_bytes_in(lnk + ["shell"], cwd3, input_bytes=b"get SUBDIR/NESTED.BIN -\nquit\n")
+        require(nested_bytes in res.stdout, "shell get - writes the file to stdout", res)
+        (cwd3 / "adir").mkdir()
+        res = run_in(lnk + ["shell"], cwd3, input_text="put adir\nget -- -DASH.TXT\nget HELLO.TXT ''\nquit\n")
+        require("openlnk: error: 'adir' is a folder" in res.stderr, "shell put of a folder", res)
+        require((cwd3 / "-DASH.TXT").read_bytes() == b"dash", "shell get -- -DASH.TXT", res)
+        help_res = run_in(lnk + ["shell"], cwd3, input_text="help put\nquit\n")
+        require("Usage: put [-f] <local-file> [<remote>]" in help_res.stdout, "shell help put", help_res)
+    finally:
+        stop_server(svr)
+    print("[Test I] PASSED")
+
+
+def run_cli_bytes_in(cmd: list[str], cwd: Path, *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, capture_output=True, timeout=CMD_TIMEOUT_S, cwd=cwd, input=input_bytes)
+
+
 def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1296,6 +1559,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_cli_errors_and_exit_codes(opensvr, openlnk, tmp_path)
         test_cli_quiet_output(opensvr, openlnk, tmp_path)
         test_cli_progress(opensvr, openlnk, tmp_path)
+        test_cli_get_put(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:

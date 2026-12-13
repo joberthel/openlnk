@@ -209,8 +209,8 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `info` | Show speed, DOS version and the remote drives (default) |
 | `ls [folder]` | List files (also `dir`) |
 | `cat <file>` | Print a file to the terminal |
-| `get <file> [-o <local>]` | Download a file |
-| `put <local> [remote]` | Upload a file |
+| `get [-f] <file> [<local>]` | Download a file (into the current folder, or to `<local>`) |
+| `put [-f] <local> [<remote>]` | Upload a file (to the root folder, or to `<remote>`) |
 | `mkdir <folder>` | Create a folder |
 | `rm <path>` | Delete a file or an empty folder |
 | `dump -o <image.img>` | Save a whole remote drive as a disk image |
@@ -218,7 +218,7 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `shell` | Interactive session; the connection stays open while you're idle |
 | `help [command]` | Show help for a command (same as `<command> --help`) |
 
-Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress line on the terminal: a bar, percentage, size, speed and time left. It appears only when the messages go to a terminal and `-q` is not used, so scripts and pipes see no extra output. `cat` and `get -o -` show it only when their data is redirected, not when it goes to the same screen.
+Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress line on the terminal: a bar, percentage, size, speed and time left. It appears only when the messages go to a terminal and `-q` is not used, so scripts and pipes see no extra output. `cat` and `get <file> -` show it only when their data is redirected, not when it goes to the same screen.
 
 | Option | Description |
 | :--- | :--- |
@@ -226,7 +226,8 @@ Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress lin
 | `--unit <L>` | Remote drive letter (`C`) or unit number (`0`–`25`); default: the first drive that's ready |
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--force-echo` | Slower but safer transfers for very old PCs (XT/8250) |
-| `-o`, `--out <file>` | Output file (`get`, `dump`) |
+| `-o`, `--out <file>` | Local file (`get`, `dump`) |
+| `-f`, `--force` | Overwrite an existing file (`get`, `put`) |
 | `--in <file>`, `--lba <sector>`, `--verify` | Input file, first sector and read-back check for `write-sector` |
 | `--start <sector>`, `--count <n>` | Sector range for `dump` |
 | `-q`, `--quiet` | Print only errors, warnings and the requested data |
@@ -246,7 +247,7 @@ Advanced options, for developers and testing (also listed in `openlnk --help`):
 | `--retries <n>` | Connection attempts before giving up (default `25`) |
 | `--self-test` | Run the built-in self-test and exit |
 
-Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT -o readme.txt` (`/` and `\` both work). A drive in the path overrides `--unit`.
+Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT` (`/` and `\` both work). A drive in the path overrides `--unit`.
 
 Help is built in: `openlnk --help` lists all commands and options, and `openlnk <command> --help` (or `openlnk help <command>`) shows usage, a description and examples for one command without connecting. Inside the `shell`, `help` lists the commands and `help <command>` shows the same text. Running `openlnk` without arguments prints a short usage and exits with `2`. The version is shown with `--version`; the Git revision in brackets (with `-dirty` for uncommitted changes) is left out when the program was built outside a Git checkout.
 
@@ -259,9 +260,31 @@ openlnk D:\GAMES> get README.TXT readme.txt
 openlnk D:\GAMES> put savegame.dat
 ```
 
+### Downloading and uploading files
+
+`get` and `put` work the same on the command line and in the `shell`:
+
+```sh
+openlnk --port /dev/ttyUSB0 get C:/CONFIG.SYS              # saved as CONFIG.SYS in the current folder
+openlnk --port /dev/ttyUSB0 get C:/CONFIG.SYS config.bak   # saved under another name
+openlnk --port /dev/ttyUSB0 get C:/CONFIG.SYS downloads/   # saved inside the folder 'downloads'
+openlnk --port /dev/ttyUSB0 get C:/CONFIG.SYS -            # written to standard output (like cat)
+openlnk --port /dev/ttyUSB0 put notes.txt                  # uploaded as NOTES.TXT
+openlnk --port /dev/ttyUSB0 put notes.txt D:/DOCS/         # uploaded into the folder D:\DOCS
+openlnk --port /dev/ttyUSB0 put long-name.txt LONGNAME.TXT # DOS name given explicitly
+```
+
+- `get` without a local name saves the file in the current folder under its name on the DOS PC. `<local>` may also be given as `-o <local>`.
+- `put` without a remote name uses the local file name in capital letters (`notes.txt` becomes `NOTES.TXT`) and puts it in the root folder of the drive (in the `shell`: the current folder). If the name does not fit DOS 8.3 (too long, more than one dot, spaces or other special characters), `put` stops with exit status `2` and asks for an explicit remote name; it never invents `~1` names.
+- A folder given as the target (an existing folder, or a name ending in `/` or `\`) receives the file under its own name.
+- Existing files are never overwritten unless you add `-f`/`--force`; otherwise the command fails with exit status `1` and the hint `use -f to overwrite`, before anything is transferred.
+- A name that starts with `-` needs `--` in front of it, e.g. `openlnk --port /dev/ttyUSB0 get -- -NOTES.TXT`.
+- A download is written to a temporary file next to the target and renamed when it is complete, so an interrupted or failed `get` leaves neither a partial file nor damages an existing one (also with `-f`). Because of this, a symbolic link at the destination is replaced by the downloaded file, not written through.
+- To print a file on the screen or pipe it, use `cat <file>` (or `get <file> -`).
+
 ### Quiet and verbose output
 
-Both tools write only the data you asked for to stdout (file contents for `cat` and `get -o -`, listings for `ls`, the output of `info`), so it can be piped or redirected safely. Everything else, such as the short result line after a transfer (`Downloaded HELLO.TXT (1.2 KB) to hello.txt`), goes to stderr.
+Both tools write only the data you asked for to stdout (file contents for `cat` and `get <file> -`, listings for `ls`, the output of `info`), so it can be piped or redirected safely. Everything else, such as the short result line after a transfer (`Downloaded HELLO.TXT (1.2 KB) to hello.txt`), goes to stderr.
 
 - `-q` / `--quiet`: no result or progress lines; errors and warnings are still shown.
 - `-v` / `--verbose`: also show connection details. `-vv` adds protocol events (`opensvr`).
@@ -281,7 +304,7 @@ The exit status tells scripts what happened:
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Failure (transfer or I/O error, error reported by the other side) |
+| `1` | Failure (transfer or I/O error, a file that already exists and `-f` was not given, error reported by the other side) |
 | `2` | Usage error (unknown option or command, missing or invalid argument) |
 | `3` | Cannot connect (port cannot be opened, no answer from the other computer, connection lost) |
 | `4` | Not found (remote or local file or folder does not exist) |

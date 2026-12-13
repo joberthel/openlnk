@@ -57,29 +57,51 @@ static const help_entry_t k_commands[] = {
 
     { "get", NULL, SCOPE_BOTH,
       "Download a file",
-      "openlnk [options] get <remote-file> [-o <local-file>]",
-      "get <remote-file> <local-file>",
+      "openlnk [options] get [-f] <remote-file> [<local>]",
+      "get [-f] <remote-file> [<local>]",
       "Copies a file from the DOS PC to this computer.\n"
       "\n"
+      "Without <local>, the file is saved in the current folder under its own\n"
+      "name. If <local> is a folder (or ends with / or \\), the file is saved\n"
+      "inside it. Use '-' to write the file to standard output instead.\n"
+      "An existing file is never overwritten unless you give -f. The file\n"
+      "appears only when the download is complete.\n"
+      "\n"
       "Options:\n"
-      "  -o, --out <file>   Save as <file>; without it (or with '-o -') the file\n"
-      "                     is written to standard output, like 'cat'\n",
-      "  " PORT_EX " get C:/CONFIG.SYS -o config.sys\n"
-      "  " PORT_EX " get D:/GAMES/README.TXT -o readme.txt\n",
-      "  get CONFIG.SYS config.sys\n"
-      "  get D:\\GAMES\\README.TXT readme.txt\n" },
+      "  -o, --out <local>  Same as giving <local> as an argument\n"
+      "  -f, --force        Replace <local> if it already exists\n",
+      "  " PORT_EX " get C:/CONFIG.SYS\n"
+      "  " PORT_EX " get C:/CONFIG.SYS config.bak\n"
+      "  " PORT_EX " get D:/GAMES/README.TXT downloads/\n"
+      "  " PORT_EX " get -f C:/AUTOEXEC.BAT backup.bat\n",
+      "  get CONFIG.SYS\n"
+      "  get CONFIG.SYS config.bak\n"
+      "  get D:\\GAMES\\README.TXT downloads/\n"
+      "  get -f AUTOEXEC.BAT backup.bat\n" },
 
     { "put", NULL, SCOPE_BOTH,
       "Upload a file",
-      "openlnk [options] put <local-file> [remote-file]",
-      "put <local-file> [remote-file]",
-      "Copies a file from this computer to the DOS PC. Without a remote name,\n"
-      "the file keeps its name and goes into the root folder of the drive (on\n"
-      "the command line) or into the current folder (in the shell).\n",
+      "openlnk [options] put [-f] <local-file> [<remote>]",
+      "put [-f] <local-file> [<remote>]",
+      "Copies a file from this computer to the DOS PC.\n"
+      "\n"
+      "Without <remote>, the file goes into the root folder of the drive (in the\n"
+      "shell: the current folder) under its own name in capital letters, e.g.\n"
+      "notes.txt becomes NOTES.TXT. The name must fit DOS (up to 8 characters,\n"
+      "a dot, up to 3); otherwise give <remote> yourself. If <remote> is a\n"
+      "folder (or ends with / or \\), the file goes inside it.\n"
+      "An existing file is never overwritten unless you give -f.\n"
+      "\n"
+      "Options:\n"
+      "  -f, --force        Replace <remote> if it already exists\n",
       "  " PORT_EX " put notes.txt\n"
-      "  " PORT_EX " put game.zip D:/GAMES/GAME.ZIP\n",
+      "  " PORT_EX " put game.zip D:/GAMES/GAME.ZIP\n"
+      "  " PORT_EX " put report.txt C:/DOCS/\n"
+      "  " PORT_EX " put -f longfilename.txt LONGFILE.TXT\n",
       "  put notes.txt\n"
-      "  put game.zip GAMES\\GAME.ZIP\n" },
+      "  put game.zip GAMES\\GAME.ZIP\n"
+      "  put report.txt DOCS\\\n"
+      "  put -f longfilename.txt LONGFILE.TXT\n" },
 
     { "mkdir", NULL, SCOPE_BOTH,
       "Create a folder",
@@ -232,7 +254,8 @@ void client_help_print_full(FILE *out) {
           "                       (default 115200)\n"
           "  --force-echo         Slower but safer transfers for very old PCs\n"
           "                       (XT / 8250 serial chip)\n"
-          "  -o, --out <file>     Output file (get, dump)\n"
+          "  -o, --out <file>     Local file (get, dump)\n"
+          "  -f, --force          Overwrite an existing file (get, put)\n"
           "  --in <file>          Input file (write-sector)\n"
           "  --lba <sector>       First sector (write-sector)\n"
           "  --start <sector>     First sector (dump)\n"
@@ -245,7 +268,7 @@ void client_help_print_full(FILE *out) {
           "Examples:\n"
           "  " PORT_EX " info\n"
           "  " PORT_EX " ls C:/GAMES\n"
-          "  " PORT_EX " get C:/CONFIG.SYS -o config.sys\n"
+          "  " PORT_EX " get C:/CONFIG.SYS\n"
           "  " PORT_EX " put notes.txt D:/NOTES.TXT\n"
           "  " PORT_EX " shell\n"
           "\n"

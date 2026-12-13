@@ -26,6 +26,7 @@
 #include "openlnk/version.h"
 #include "cli_out.h"
 #include "cli_progress.h"
+#include "cli_xfer.h"
 #include "client_help.h"
 
 #include <ctype.h>
@@ -1648,11 +1649,6 @@ static int cmd_ls(olnk_client_t *cli, uint8_t unit, const char *subdir) {
 
 typedef bool (*fat_get_write_fn)(const uint8_t *src, size_t len, void *ud);
 
-static bool fat_get_fp_writer(const uint8_t *src, size_t len, void *ud) {
-    FILE *fp = (FILE *)ud;
-    return fwrite(src, 1U, len, fp) == len;
-}
-
 typedef struct {
     uint8_t *dst;
     uint32_t cap;
@@ -1669,6 +1665,11 @@ static bool fat_get_mem_writer(const uint8_t *src, size_t len, void *ud) {
     return true;
 }
 
+/* Called once the remote file is known to exist, before any data is fetched.
+ * Returns 0 to abort (after reporting why), 1 to go on with a progress display,
+ * 2 to go on without one. */
+typedef int (*fat_get_prepare_fn)(const fat_dirent_t *ent, void *ud);
+
 static bool fat_get_impl(
     olnk_client_t *cli,
     uint8_t unit,
@@ -1676,8 +1677,9 @@ static bool fat_get_impl(
     fat_get_write_fn write_fn,
     void *ud,
     uint32_t *out_size,
-    const char *progress_label /* NULL: no progress display; the caller ends it */
+    fat_get_prepare_fn prepare /* NULL: no hook, no progress display; the caller ends the display */
 ) {
+    int show_progress = 0;
     static uint8_t cluster_buf[OLNK_MAX_PAYLOAD_SIZE];
     remote_fat_vol_t vol;
     fat_dirent_t ent;
@@ -1695,10 +1697,17 @@ static bool fat_get_impl(
         return false;
     }
 
+    if (prepare != NULL) {
+        show_progress = prepare(&ent, ud);
+        if (show_progress == 0) {
+            return false;
+        }
+        show_progress = (show_progress == 1);
+    }
     cur_cluster = ent.start_cluster;
     remaining = ent.file_size;
-    if ((progress_label != NULL) && (ent.file_size > 0UL)) {
-        cli_progress_begin(progress_label, (uint64_t)ent.file_size);
+    if (show_progress && (ent.file_size > 0UL)) {
+        cli_progress_begin(ent.name, (uint64_t)ent.file_size);
     }
 
     while (remaining > 0UL) {
@@ -1772,55 +1781,54 @@ static bool fat_get_impl(
 
 /* Last path component of a remote (DOS or POSIX style) path, for messages. */
 static const char *remote_base_name(const char *path) {
-    const char *base = path;
-    const char *p;
-    for (p = path; *p != '\0'; ++p) {
-        if ((*p == '\\') || (*p == '/')) {
-            base = p + 1;
-        }
-    }
-    return base;
+    return cli_xfer_base_name(path);
 }
 
-static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, const char *out_path) {
-    FILE *out_fp = stdout;
-    bool close_out = false;
+typedef struct {
+    cli_xfer_sink_t sink;
+    const char *local; /* destination argument, NULL = current directory */
+    int force;
+    int code;          /* exit code when prepare failed */
+} get_ctx_t;
+
+static bool get_sink_writer(const uint8_t *src, size_t len, void *ud) {
+    return fwrite(src, 1U, len, ((get_ctx_t *)ud)->sink.fp) == len;
+}
+
+static int get_prepare(const fat_dirent_t *ent, void *ud) {
+    get_ctx_t *ctx = (get_ctx_t *)ud;
+    ctx->code = cli_xfer_sink_open(&ctx->sink, ctx->local, ent->name, ctx->force);
+    if (ctx->code != 0) {
+        return 0;
+    }
+    /* Data going to a terminal on stdout must not be mixed with the progress line. */
+    return cli_progress_file_is_tty(ctx->sink.fp) ? 2 : 1;
+}
+
+/* local_arg: NULL = file of the same name in the current directory, "-" = stdout,
+ * a folder = inside it, otherwise the file name to write. */
+static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path,
+                   const char *local_arg, bool force) {
+    get_ctx_t ctx;
     uint32_t fsize = 0UL;
     double secs;
     bool ok;
 
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.local = local_arg;
+    ctx.force = force ? 1 : 0;
     remote_path = split_drive(remote_path, &unit);
 
-    if ((out_path != NULL) && (strcmp(out_path, "-") != 0)) {
-        out_fp = fopen(out_path, "wb");
-        if (out_fp == NULL) {
-            cli_error("cannot open '%s' for writing: %s", out_path, strerror(errno));
-            return cli_fail();
-        }
-        close_out = true;
-    }
-
-    /* Data going to a terminal on stdout must not be mixed with the progress line. */
-    ok = fat_get_impl(cli, unit, remote_path, fat_get_fp_writer, out_fp, &fsize,
-                      !cli_progress_file_is_tty(out_fp) ? remote_base_name(remote_path) : NULL);
+    ok = fat_get_impl(cli, unit, remote_path, get_sink_writer, &ctx, &fsize, get_prepare);
     secs = cli_progress_end(ok ? 1 : 0);
-    if (close_out) {
-        bool is_reg = true; /* Windows: plain remove as before */
-#if !defined(_WIN32)
-        struct stat st;
-        is_reg = (fstat(fileno(out_fp), &st) == 0) && S_ISREG(st.st_mode);
-#endif
-        fclose(out_fp);
-        if (!ok && is_reg) {
-            (void)remove(out_path); /* never leave a partial download behind */
-        }
-        if (ok) {
-            char sz[192];
-            cli_progress_format_result(sz, sizeof(sz), (uint64_t)fsize, secs);
-            cli_info("Downloaded %s (%s) to %s", remote_base_name(remote_path), sz, out_path);
-        }
-    } else {
-        fflush(out_fp);
+    if (ctx.sink.fp == NULL) {
+        return ok ? 0 : cli_fail(); /* nothing was opened: failed before the transfer */
+    }
+    ok = cli_xfer_sink_close(&ctx.sink, ok ? 1 : 0) ? true : false;
+    if (ok && !ctx.sink.to_stdout) {
+        char sz[192];
+        cli_progress_format_result(sz, sizeof(sz), (uint64_t)fsize, secs);
+        cli_info("Downloaded %s (%s) to %s", remote_base_name(remote_path), sz, ctx.sink.dest);
     }
     return ok ? 0 : cli_fail();
 }
@@ -1872,7 +1880,11 @@ static bool fat_put_impl(
     fat_put_read_fn read_fn,
     void *ud,
     uint32_t file_size,
-    const char *remote_path,
+    const char *remote_path,   /* "" = root folder of the drive */
+    const char *dir_local_name,    /* local file name, converted to 8.3 when remote_path is a folder */
+    bool force,                /* replace an existing file */
+    char *final_path,          /* receives the path written (for messages); may be NULL */
+    size_t final_cap,
     const char *progress_label /* NULL: no progress display; the caller ends it */
 ) {
     static uint8_t io_buf[OLNK_MAX_PAYLOAD_SIZE];
@@ -1892,23 +1904,70 @@ static bool fat_put_impl(
     uint16_t dtime = 0U;
     uint16_t ddate = 0U;
 
+    bool want_dir = (remote_path[0] == '\0') || cli_xfer_ends_with_sep(remote_path);
+    bool in_dir = false;
+    char name83[16];
+    char shown[160];
+
     if (!remote_fat_mount(cli, unit, &vol)) {
         return false;
     }
-    if (!resolve_parent_dir(cli, &vol, remote_path, &parent_cluster, pat83, leaf_name)) {
-        if (!cli_pending()) {
-            cli_error_code(CLI_EXIT_USAGE, "invalid remote path: %s", remote_path);
-            cli_hint("file names must be DOS 8.3 names (up to 8 characters, a dot, up to 3)");
+    existing.found = false;
+    if (remote_path[0] == '\0') {
+        in_dir = true; /* the root folder itself */
+    } else {
+        if (!resolve_parent_dir(cli, &vol, remote_path, &parent_cluster, pat83, leaf_name)) {
+            if (!cli_pending()) {
+                cli_error_code(CLI_EXIT_USAGE, "invalid remote path: %s", remote_path);
+                cli_hint("file names must be DOS 8.3 names (up to 8 characters, a dot, up to 3)");
+            }
+            return false;
         }
-        return false;
+        if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &existing)) {
+            return false;
+        }
+        if (existing.found && existing.is_dir) {
+            parent_cluster = existing.start_cluster;
+            in_dir = true;
+        } else if (want_dir) {
+            cli_error_code(CLI_EXIT_NOT_FOUND, "folder not found: %s", remote_path);
+            return false;
+        }
     }
-
-    if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &existing)) {
-        return false;
+    (void)snprintf(shown, sizeof(shown), "%s", remote_path);
+    if (in_dir) {
+        size_t sl = strlen(shown);
+        if ((dir_local_name == NULL) || !cli_xfer_local_to_83(dir_local_name, name83, sizeof(name83))) {
+            cli_error_code(CLI_EXIT_USAGE, "'%s' is not a valid DOS file name",
+                           (dir_local_name != NULL) ? cli_xfer_base_name(dir_local_name) : "");
+            cli_hint("give a remote name explicitly, e.g. put <local> %s%sNAME.EXT",
+                     remote_path, want_dir ? "" : "/");
+            return false;
+        }
+        make_83_pattern(name83, pat83);
+        {
+            uint8_t tmp_ent[32];
+            memset(tmp_ent, 0, sizeof(tmp_ent));
+            memcpy(tmp_ent, pat83, 11U);
+            format_83_name(tmp_ent, leaf_name);
+        }
+        while ((sl > 0U) && ((shown[sl - 1U] == '\\') || (shown[sl - 1U] == '/'))) {
+            shown[--sl] = '\0';
+        }
+        (void)snprintf(shown + sl, sizeof(shown) - sl, "%s%s", (sl > 0U) ? "\\" : "", leaf_name);
+        existing.found = false;
+        if (!scan_dir_entries(cli, &vol, parent_cluster, pat83, &existing)) {
+            return false;
+        }
     }
     if (existing.found) {
         if (existing.is_dir) {
-            cli_error("cannot overwrite directory: %s", remote_path);
+            cli_error("cannot overwrite directory: %s", shown);
+            return false;
+        }
+        if (!force) {
+            cli_error("'%s' already exists on the DOS PC", shown);
+            cli_hint("use -f to overwrite");
             return false;
         }
         slot_lba = existing.entry_lba;
@@ -1918,6 +1977,9 @@ static bool fat_put_impl(
         if (!fat_find_free_dirent_slot(cli, &vol, parent_cluster, &slot_lba, &slot_off)) {
             return false;
         }
+    }
+    if (final_path != NULL) {
+        (void)snprintf(final_path, final_cap, "%s", shown);
     }
 
     max_secs = (uint16_t)(sizeof(io_buf) / (size_t)vol.bps);
@@ -2002,7 +2064,7 @@ static bool fat_put_impl(
     /* New entry is live; the old chain is now unreferenced and can be released. */
     if (old_start_cluster >= 2U) {
         if (!remote_fat_free_chain(cli, &vol, old_start_cluster)) {
-            cli_warn("could not free the old data of %s on the remote drive", remote_path);
+            cli_warn("could not free the old data of %s on the remote drive", shown);
             cli_reset(); /* the upload itself succeeded */
         }
     }
@@ -2020,30 +2082,39 @@ static bool fat_put_bytes(
     mr.src = data;
     mr.size = size;
     mr.pos = 0UL;
-    return fat_put_impl(cli, unit, fat_put_mem_reader, &mr, size, remote_path, NULL);
+    return fat_put_impl(cli, unit, fat_put_mem_reader, &mr, size, remote_path, NULL, true, NULL, 0U, NULL);
 }
 
+/* remote_arg: NULL = into default_dir under the local file's DOS name; an
+ * existing folder (or a name ending in / or \) = inside it; otherwise the
+ * remote file name. default_dir is "X:\FOLDER" (the shell's current folder)
+ * or NULL for the root folder of `unit`. */
 static int cmd_put(
     olnk_client_t *cli,
     uint8_t unit,
     const char *local_path,
-    const char *remote_path
+    const char *remote_arg,
+    const char *default_dir,
+    bool force
 ) {
     FILE *fp;
     long sz;
-    const char *target = split_drive(remote_path, &unit);
+    char target_buf[256];
+    const char *target;
+    char name83[16];
+    char final_path[160];
+    const char *label;
     double secs;
     bool ok;
 
-    if ((target == NULL) || (target[0] == '\0')) {
-        const char *p = local_path;
-        target = local_path;
-        while (*p != '\0') {
-            if ((*p == '/') || (*p == '\\')) {
-                target = p + 1;
-            }
-            ++p;
-        }
+    if (remote_arg != NULL) {
+        (void)snprintf(target_buf, sizeof(target_buf), "%s", remote_arg);
+    } else {
+        (void)snprintf(target_buf, sizeof(target_buf), "%s\\", (default_dir != NULL) ? default_dir : "");
+    }
+    target = split_drive(target_buf, &unit);
+    if (!cli_xfer_local_to_83(local_path, name83, sizeof(name83))) {
+        name83[0] = '\0'; /* only a problem if the name is needed (folder target) */
     }
 
     fp = fopen(local_path, "rb");
@@ -2067,13 +2138,20 @@ static int cmd_put(
     }
     rewind(fp);
 
-    ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target, remote_base_name(target));
+    {
+        const char *tb = cli_xfer_base_name(target);
+        label = ((tb[0] != '\0') && !cli_xfer_ends_with_sep(target)) ? tb
+                : (name83[0] != '\0') ? name83 : cli_xfer_base_name(local_path);
+    }
+    ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target,
+                      local_path, force, final_path, sizeof(final_path),
+                      label);
     secs = cli_progress_end(ok ? 1 : 0);
     fclose(fp);
     if (ok) {
         char szs[192];
         cli_progress_format_result(szs, sizeof(szs), (uint64_t)sz, secs);
-        cli_info("Uploaded %s (%s) to %c:\\%s", local_path, szs, (char)('A' + (char)unit), target);
+        cli_info("Uploaded %s (%s) to %c:\\%s", local_path, szs, (char)('A' + (char)unit), final_path);
     }
     return ok ? 0 : cli_fail();
 }
@@ -2730,6 +2808,33 @@ static int run_self_test(void) {
         fprintf(stderr, "openlnk self-test FAIL: invalid 8.3 name accepted\n");
         return 15;
     }
+    /* put into a folder keeps the given name; an existing file needs force */
+    {
+        fat_mem_reader_t pr;
+        char shown[64];
+        pr.src = fat_tx;
+        pr.size = 50UL;
+        pr.pos = 0UL;
+        if (!fat_put_impl(&cli, 0U, fat_put_mem_reader, &pr, 50UL, "SUBDIR/", "FOLD.BIN", false,
+                          shown, sizeof(shown), NULL) || (strcmp(shown, "SUBDIR\\FOLD.BIN") != 0)) {
+            fprintf(stderr, "openlnk self-test FAIL: put into folder\n");
+            return 15;
+        }
+        pr.pos = 0UL;
+        if (fat_put_impl(&cli, 0U, fat_put_mem_reader, &pr, 50UL, "SUBDIR", "FOLD.BIN", false,
+                         NULL, 0U, NULL)) {
+            fprintf(stderr, "openlnk self-test FAIL: put replaced an existing file without force\n");
+            return 15;
+        }
+        cli_reset();
+        pr.pos = 0UL;
+        if (!fat_put_impl(&cli, 0U, fat_put_mem_reader, &pr, 50UL, "SUBDIR", "FOLD.BIN", true,
+                          NULL, 0U, NULL) ||
+            (cmd_rm(&cli, 0U, "SUBDIR/FOLD.BIN") != 0)) {
+            fprintf(stderr, "openlnk self-test FAIL: forced put into folder\n");
+            return 15;
+        }
+    }
     if (cmd_rm(&cli, 0U, "SUBDIR/TEST.BIN") != 0) {
         fprintf(stderr, "openlnk self-test FAIL: rm SUBDIR/TEST.BIN\n");
         return 16;
@@ -2875,6 +2980,10 @@ static int run_self_test(void) {
 
     if (cli_progress_self_test() != 0) {
         fprintf(stderr, "openlnk self-test FAIL: progress formatting\n");
+        return 1;
+    }
+    if (cli_xfer_self_test() != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: get/put arguments\n");
         return 1;
     }
 
@@ -3176,37 +3285,57 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
                 }
             } else if (strcmp(cmd, "cat") == 0) {
                 if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
-                    crc = cmd_get(cli, u, full, "-");
+                    crc = cmd_get(cli, u, full, "-", false);
                     putchar('\n');
                 } else {
                     cli_error("usage: cat <remote_path>");
                 }
-            } else if (strcmp(cmd, "get") == 0) {
-                if ((arg1 != NULL) && (arg2 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
-                    crc = cmd_get(cli, u, full, arg2);
-                } else {
-                    cli_error("usage: get <remote_path> <local_file>");
-                }
-            } else if (strcmp(cmd, "put") == 0) {
+            } else if ((strcmp(cmd, "get") == 0) || (strcmp(cmd, "put") == 0)) {
+                char *tok[8];
+                int nt = 0;
+                char *t;
+                cli_xfer_args_t xa;
+                const char *src = NULL;
+                const char *dst = NULL;
+                bool is_get = (strcmp(cmd, "get") == 0);
+
                 if (arg1 != NULL) {
-                    /* Without a remote name, upload into the current directory */
-                    const char *name = arg2;
-                    if (name == NULL) {
-                        const char *q;
-                        name = arg1;
-                        for (q = arg1; *q != '\0'; ++q) {
-                            if ((*q == '/') || (*q == '\\')) {
-                                name = q + 1;
-                            }
-                        }
-                    }
-                    if (shell_resolve(&sh, name, &u, full2, sizeof(full2))) {
-                        crc = cmd_put(cli, u, arg1, full2);
+                    tok[nt++] = arg1;
+                }
+                if (arg2 != NULL) {
+                    tok[nt++] = arg2;
+                }
+                while ((nt < 8) && ((t = strtok(NULL, " \t\r\n")) != NULL)) {
+                    tok[nt++] = t;
+                }
+                cli_xfer_args_init(&xa, cmd, 1);
+                crc = cli_xfer_parse_tokens(&xa, nt, tok);
+                if (crc == 0) {
+                    crc = cli_xfer_resolve(&xa, &src, &dst);
+                }
+                if (crc != 0) {
+                    /* already reported */
+                } else if (is_get) {
+                    if (shell_resolve(&sh, src, &u, full, sizeof(full))) {
+                        crc = cmd_get(cli, u, full, dst, xa.force != 0);
                     } else {
-                        cli_error("invalid path: %s", name);
+                        cli_error("invalid path: %s", src);
                     }
+                } else if (dst == NULL) {
+                    /* Into the current folder under the DOS name of the local file */
+                    if (shell_resolve(&sh, "", &u, full2, sizeof(full2))) {
+                        crc = cmd_put(cli, u, src, NULL, full2, xa.force != 0);
+                    }
+                } else if (shell_resolve(&sh, dst, &u, full2, sizeof(full2))) {
+                    size_t dl = strlen(full2);
+                    if (cli_xfer_ends_with_sep(dst) && (dl > 0U) && (full2[dl - 1U] != '\\') &&
+                        ((dl + 1U) < sizeof(full2))) {
+                        full2[dl] = '\\'; /* the user asked for a folder */
+                        full2[dl + 1U] = '\0';
+                    }
+                    crc = cmd_put(cli, u, src, full2, NULL, xa.force != 0);
                 } else {
-                    cli_error("usage: put <local_file> [remote_path]");
+                    cli_error("invalid path: %s", dst);
                 }
             } else if (strcmp(cmd, "mkdir") == 0) {
                 if ((arg1 != NULL) && shell_resolve(&sh, arg1, &u, full, sizeof(full))) {
@@ -3276,11 +3405,11 @@ static int check_command_args(const char *command, const char *cmd_arg,
         return 0;
     }
     if ((strcmp(command, "cat") == 0) || (strcmp(command, "mkdir") == 0) ||
-        (strcmp(command, "rm") == 0) || (strcmp(command, "get") == 0)) {
+        (strcmp(command, "rm") == 0)) {
         return (cmd_arg != NULL) ? 0 : command_needs(command, "a remote path");
     }
-    if (strcmp(command, "put") == 0) {
-        return ((in_path != NULL) || (cmd_arg != NULL)) ? 0 : command_needs(command, "a local file");
+    if ((strcmp(command, "get") == 0) || (strcmp(command, "put") == 0)) {
+        return 0; /* checked together with the other get/put arguments in main() */
     }
     if (strcmp(command, "dump") == 0) {
         return (out_path != NULL) ? 0 : command_needs(command, "an output file (-o <out.img>)");
@@ -3323,6 +3452,10 @@ int main(int argc, char **argv) {
     uint32_t start_lba = 0UL;
     uint32_t sector_count = 0UL;
     bool verify_write = false;
+    bool force_overwrite = false;
+    bool opts_ended = false;
+    const char *xfer_src = NULL;
+    const char *xfer_dst = NULL;
     int i;
 
     cli_set_program("openlnk");
@@ -3331,6 +3464,22 @@ int main(int argc, char **argv) {
         return (int)CLI_EXIT_USAGE;
     }
     for (i = 1; i < argc; ++i) {
+        if (!opts_ended && (strcmp(argv[i], "--") == 0)) {
+            opts_ended = true; /* everything after it is a command or argument, even "-X" */
+            continue;
+        }
+        if (opts_ended) {
+            if (command == NULL) {
+                command = argv[i];
+            } else if (cmd_arg == NULL) {
+                cmd_arg = argv[i];
+            } else if (cmd_arg2 == NULL) {
+                cmd_arg2 = argv[i];
+            } else {
+                return cli_usage_error("unexpected extra argument '%s'", argv[i]);
+            }
+            continue;
+        }
         if (strcmp(argv[i], "--version") == 0) {
             cli_print_version();
             return 0;
@@ -3381,6 +3530,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--burst") == 0) {
             rx_echo = false;
         } else if (((strcmp(argv[i], "-o") == 0) || (strcmp(argv[i], "--out") == 0)) && ((i + 1) < argc)) {
+            if (out_path != NULL) {
+                return cli_usage_error("option '%s' given more than once", argv[i]);
+            }
             out_path = argv[++i];
         } else if ((strcmp(argv[i], "--in") == 0) && ((i + 1) < argc)) {
             in_path = argv[++i];
@@ -3390,7 +3542,9 @@ int main(int argc, char **argv) {
             sector_count = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--verify") == 0) {
             verify_write = true;
-        } else if (argv[i][0] == '-') {
+        } else if ((strcmp(argv[i], "-f") == 0) || (strcmp(argv[i], "--force") == 0)) {
+            force_overwrite = true;
+        } else if ((argv[i][0] == '-') && (argv[i][1] != '\0')) { /* a lone "-" is an argument (stdout) */
             if (option_needs_value(argv[i])) {
                 return cli_usage_error("option '%s' needs a value", argv[i]);
             }
@@ -3422,6 +3576,28 @@ int main(int argc, char **argv) {
         if (urc != 0) {
             return urc;
         }
+    }
+    if ((strcmp(command, "get") == 0) || (strcmp(command, "put") == 0)) {
+        cli_xfer_args_t xa;
+        int xrc;
+        cli_xfer_args_init(&xa, command, 0);
+        xa.force = force_overwrite ? 1 : 0;
+        xa.out = out_path;
+        xa.in = in_path;
+        if (cmd_arg != NULL) {
+            xa.pos[xa.npos++] = cmd_arg;
+        }
+        if (cmd_arg2 != NULL) {
+            xa.pos[xa.npos++] = cmd_arg2;
+        }
+        xrc = cli_xfer_resolve(&xa, &xfer_src, &xfer_dst);
+        if (xrc != 0) {
+            return xrc;
+        }
+    } else if (force_overwrite) {
+        cli_error_code(CLI_EXIT_USAGE, "option -f/--force only applies to get and put");
+        cli_hint("run 'openlnk --help' for usage");
+        return (int)CLI_EXIT_USAGE;
     }
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
         return cli_usage_error("no serial port given (use --port <device>)");
@@ -3500,13 +3676,11 @@ int main(int argc, char **argv) {
         } else if ((strcmp(command, "ls") == 0) || (strcmp(command, "dir") == 0)) {
             rc = cmd_ls(&cli, target_unit, cmd_arg);
         } else if (strcmp(command, "cat") == 0) {
-            rc = cmd_get(&cli, target_unit, cmd_arg, "-");
+            rc = cmd_get(&cli, target_unit, cmd_arg, "-", false);
         } else if (strcmp(command, "get") == 0) {
-            rc = cmd_get(&cli, target_unit, cmd_arg, (out_path != NULL) ? out_path : "-");
+            rc = cmd_get(&cli, target_unit, xfer_src, xfer_dst, force_overwrite);
         } else if (strcmp(command, "put") == 0) {
-            const char *local_src = (in_path != NULL) ? in_path : cmd_arg;
-            const char *remote_dst = (in_path != NULL) ? cmd_arg : ((out_path != NULL) ? out_path : cmd_arg2);
-            rc = cmd_put(&cli, target_unit, local_src, remote_dst);
+            rc = cmd_put(&cli, target_unit, xfer_src, xfer_dst, NULL, force_overwrite);
         } else if (strcmp(command, "mkdir") == 0) {
             rc = cmd_mkdir(&cli, target_unit, cmd_arg);
         } else if (strcmp(command, "rm") == 0) {
