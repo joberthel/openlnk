@@ -226,8 +226,8 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `info [--free]` | Show the connection and the remote drives with size, label and free space (default) |
 | `ls [-l] [folder]` | List files (also `dir`); `-l` shows exact sizes in bytes |
 | `cat <file>` | Print a file to the terminal |
-| `get [-f] <file> [<local>]` | Download a file (into the current folder, or to `<local>`) |
-| `put [-f] <local> [<remote>]` | Upload a file (to the root folder, or to `<remote>`) |
+| `get [-f] [-r] <path> [<local>]` | Download a file (into the current folder, or to `<local>`); `-r` downloads a whole folder |
+| `put [-f] [-r] <local> [<remote>]` | Upload a file (to the root folder, or to `<remote>`); `-r` uploads a whole folder |
 | `mkdir <folder>` | Create a folder |
 | `rm <path>` | Delete a file or an empty folder |
 | `dump -o <image.img>` | Save a whole remote drive as a disk image |
@@ -272,7 +272,8 @@ Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress lin
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--force-echo` | Slower but safer transfers for very old PCs (XT/8250) |
 | `-o`, `--out <file>` | Local file (`get`, `dump`) |
-| `-f`, `--force` | Overwrite an existing file (`get`, `put`) |
+| `-f`, `--force` | Overwrite existing files (`get`, `put`) |
+| `-r`, `--recursive` | A whole folder with everything in it (`get`, `put`) |
 | `--in <file>`, `--lba <sector>`, `--verify` | Input file, first sector and read-back check for `write-sector` |
 | `--start <sector>`, `--count <n>` | Sector range for `dump` |
 | `-q`, `--quiet` | Print only errors, warnings and the requested data |
@@ -326,6 +327,29 @@ openlnk --port /dev/ttyUSB0 put long-name.txt LONGNAME.TXT # DOS name given expl
 - A name that starts with `-` needs `--` in front of it, e.g. `openlnk --port /dev/ttyUSB0 get -- -NOTES.TXT`.
 - A download is written to a temporary file next to the target and renamed when it is complete, so an interrupted or failed `get` leaves neither a partial file nor damages an existing one (also with `-f`). Because of this, a symbolic link at the destination is replaced by the downloaded file, not written through.
 - To print a file on the screen or pipe it, use `cat <file>` (or `get <file> -`).
+- Downloaded files get the date and time they have on the DOS PC.
+- Without `-r`, `get` and `put` refuse a folder (exit status `2`, hint `use -r to download a folder` / `use -r to upload a folder`). Press Ctrl-C to stop a transfer: the partial download is removed and the command exits with status `1`.
+
+### Whole folders: `get -r` and `put -r`
+
+```
+openlnk --port /dev/ttyUSB0 get -r D:/GAMES                # creates ./GAMES with everything from D:\GAMES
+openlnk --port /dev/ttyUSB0 get -r D:/GAMES backup/        # backup/ exists: creates backup/GAMES
+openlnk --port /dev/ttyUSB0 get -r D:/GAMES mygames        # mygames does not exist: it becomes the new folder
+openlnk --port /dev/ttyUSB0 put -r mygame                  # uploads to \MYGAME on the drive (in the shell: in the current folder)
+openlnk --port /dev/ttyUSB0 put -r mygame D:/GAMES/        # D:\GAMES exists: creates D:\GAMES\MYGAME
+openlnk --port /dev/ttyUSB0 put -r -f mygame D:/OLD        # D:\OLD does not exist: it becomes the new folder, files are replaced
+```
+
+Both give one progress bar for the whole folder (the label shows the current file and `(n/N)`), and a result line such as `Downloaded GAMES (12 files, 3 folders, 1.2 MB in 14 s, 85 KB/s) to ./GAMES`. `-v` also prints a line per file, `-q` prints nothing. The rules are those of `cp -r`:
+
+- The target is `<local>/<FOLDER>` if `<local>` is an existing folder (or ends in `/`), otherwise `<local>` itself is the new folder; without `<local>` it is `./<FOLDER>` (`put`: `<FOLDER>` in capital letters in the root folder of the drive, in the `shell` the current folder). The parent folder must exist. Existing folders are merged into. `get -r` of a file is a plain `get`; `get -r` of a whole drive (`get -r D:/ target`) needs the target folder.
+- Everything is checked before the first byte is transferred. Existing files stop the command with exit status `1` and a list of up to 5 of them, unless you add `-f`; a file where a folder is needed (or the other way round) always stops it.
+- `put -r` never shortens names: every file and folder name must be a valid DOS 8.3 name (capital letters are added automatically) and no two names in one folder may become the same (`a.txt` and `A.TXT`), and a whole DOS path may have 64 characters at most. Otherwise the command stops with exit status `2` and lists up to 10 offending paths; nothing has been uploaded. Rename them and try again.
+- `put -r` skips symbolic links and special files with a warning, and does not follow links to folders.
+- `get -r` checks the names on the DOS PC while it reads the folder, before anything is downloaded. Characters above 127 are read as code page 437 and written as UTF-8 (not on Windows, where such names are refused). Names that cannot be used as file names here (`/ \ : * ? " < > |`, control characters, an empty name or one that starts with a dot, the Windows device names `CON`, `NUL`, `COM1` and so on) and names that would become equal on this computer stop the command with exit status `2` and a list of the offending paths.
+- Ctrl-C stops a running transfer. In the `shell` it ends only that command (the file being downloaded is removed) and you stay at the prompt; Ctrl-C at an idle prompt only reminds you to type `quit`.
+- The transfer stops at the first error (or Ctrl-C), names the file and says how many files were done (`stopped at SUB/A.TXT: 3 of 12 files uploaded`); the exit status is that of the error (for example `3` when the connection is lost). When the drive is full or the root folder has no free entry, some files may already be on the DOS PC. A download never leaves a partial file behind.
 
 ### Quiet and verbose output
 

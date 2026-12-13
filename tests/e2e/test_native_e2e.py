@@ -21,8 +21,10 @@ from __future__ import annotations
 import argparse
 import errno
 import os
+import random
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -629,7 +631,7 @@ HELP_JARGON = ("clean-room", "libopenlnk", "zero-alloc", "Phase A", "Echo-Paced"
 HELP_SECTIONS = ("Usage:", "Options:", "Examples:", "Advanced options", "Exit status:")
 # Every option the parsers accept (besides the shared -q/-v/--color, which are checked too).
 OPENLNK_OPTIONS = (
-    "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "-f", "--force", "--in", "--lba", "--start", "--count",
+    "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "-f", "--force", "-r", "--recursive", "--in", "--lba", "--start", "--count",
     "--verify", "--pipe", "--peer-pipe", "--burst", "--pace-us", "--retries", "--self-test",
     "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
 )
@@ -719,7 +721,7 @@ def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
         if outputs[0] != outputs[1]:
             raise AssertionError(f"openlnk {cmd} --help and 'help {cmd}' differ")
     res = run_cli([str(openlnk), "get", "--help"])
-    for needle in ("Usage: openlnk [options] get [-f] <remote-file>", "Examples:", "-o"):
+    for needle in ("Usage: openlnk [options] get [-f] [-r] <remote-path>", "Examples:", "-o"):
         if needle not in res.stdout:
             raise AssertionError(f"openlnk get --help lacks '{needle}':\n{res.stdout}")
     res = run_cli([str(openlnk), "dir", "--help"])
@@ -873,7 +875,7 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
         res = run_cli(lnk + ["shell"], input_text="help\nhelp get\nhelp nosuch\nquit\n")
         if res.returncode != 0:
             raise AssertionError(f"shell help exit code {res.returncode}\n{res.stdout}\n{res.stderr}")
-        for needle in ("Commands:", "mkdir", "Usage: get [-f] <remote-file> [<local>]", "Examples:"):
+        for needle in ("Commands:", "mkdir", "Usage: get [-f] [-r] <remote-path> [<local>]", "Examples:"):
             if needle not in res.stdout:
                 raise AssertionError(f"shell help stdout lacks '{needle}':\n{res.stdout}")
         if "openlnk: error: unknown command 'nosuch'" not in res.stderr:
@@ -1457,7 +1459,7 @@ def test_cli_get_put(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
         expect_failure("put missing local", res, 4, "openlnk", "local file not found")
         (work / "somedir").mkdir()
         res = run_in(lnk + ["put", "somedir"], work)
-        expect_failure("put of a local folder", res, 2, "openlnk", "'somedir' is a folder", hint="single files")
+        expect_failure("put of a local folder", res, 2, "openlnk", "'somedir' is a folder", hint="use -r to upload a folder")
         res = run_in(lnk + ["put"], work)
         expect_failure("put without arguments", res, 2, "openlnk", "put needs a local file", hint="put --help")
 
@@ -1539,10 +1541,551 @@ def test_cli_get_put(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
         require("openlnk: error: 'adir' is a folder" in res.stderr, "shell put of a folder", res)
         require((cwd3 / "-DASH.TXT").read_bytes() == b"dash", "shell get -- -DASH.TXT", res)
         help_res = run_in(lnk + ["shell"], cwd3, input_text="help put\nquit\n")
-        require("Usage: put [-f] <local-file> [<remote>]" in help_res.stdout, "shell help put", help_res)
+        require("Usage: put [-f] [-r] <local-path> [<remote>]" in help_res.stdout, "shell help put", help_res)
     finally:
         stop_server(svr)
     print("[Test I] PASSED")
+
+
+# ---------------------------------------------------------------------------------------------
+# Test J: get -r / put -r
+# ---------------------------------------------------------------------------------------------
+
+def tree_snapshot(root: Path, *, upper: bool = False) -> dict[str, bytes | None]:
+    """{relative path: contents, or None for a folder} of a tree (names upper-cased on request)."""
+    out: dict[str, bytes | None] = {}
+    for p in sorted(root.rglob("*")):
+        if ".openlnk-part" in p.name:
+            raise AssertionError(f"temporary file left behind: {p}")
+        rel = p.relative_to(root).as_posix()
+        out[rel.upper() if upper else rel] = None if p.is_dir() else p.read_bytes()
+    return out
+
+
+def part_files(root: Path) -> list[str]:
+    return [p.name for p in root.rglob("*") if ".openlnk-part" in p.name]
+
+
+def start_share_server(opensvr: Path, pipe_prefix: Path, share_dir: Path, extra: list[str] | None = None) -> subprocess.Popen[str]:
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir)] + (extra or []),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    wait_for_fifos(pipe_prefix, svr)
+    return svr
+
+
+def test_cli_tree_get(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J1: get -r, command line and shell."""
+    print("[Test J1] get -r (whole folders)...")
+    pipe_prefix = tmp_path / "tget_pipe"
+    share_dir = tmp_path / "tget_share"
+    games = share_dir / "GAMES"
+    (games / "DOOM" / "DATA").mkdir(parents=True)
+    (games / "DOOM" / "EMPTY").mkdir()
+    (games / "README.TXT").write_bytes(b"read me\r\n")
+    binary = bytes((i * 131 + (i >> 7) * 17) & 0xFF for i in range(70000))
+    (games / "DOOM" / "DOOM.EXE").write_bytes(binary)
+    (games / "DOOM" / "DATA" / "LEVEL1.DAT").write_bytes(binary[::-1][:33333])
+    (games / "DOOM" / "DATA" / "ZERO.TXT").write_bytes(b"")
+    stamp = time.mktime((2001, 2, 3, 4, 6, 0, 0, 0, -1))
+    os.utime(games / "README.TXT", (stamp, stamp))
+    expected = tree_snapshot(games)
+    require_text(len(expected) == 7, "fixture size")
+    svr = start_share_server(opensvr, pipe_prefix, share_dir)
+    try:
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        work = tmp_path / "tget_work"
+        work.mkdir()
+
+        # Default target ./GAMES, byte-exact, result line, nothing on stdout.
+        c1 = work / "c1"
+        c1.mkdir()
+        res = run_in(lnk + ["get", "-r", "GAMES"], c1)
+        require(res.returncode == 0 and res.stdout == "", "get -r exit code and stdout", res)
+        require(re.fullmatch(r"Downloaded GAMES \(4 files, 3 folders, [^)]+\) to \./GAMES\n", res.stderr) is not None,
+                "get -r result line", res)
+        require(tree_snapshot(c1 / "GAMES") == expected, "get -r tree differs from the source", res)
+        require(abs((c1 / "GAMES" / "README.TXT").stat().st_mtime - stamp) <= 2, "get -r keeps the DOS date", res)
+        (c1 / "single").mkdir()
+        res = run_in(lnk + ["get", "GAMES/README.TXT"], c1 / "single")
+        require(abs((c1 / "single" / "README.TXT").stat().st_mtime - stamp) <= 2, "plain get keeps the DOS date", res)
+
+        # Everything exists: refused without -f, nothing touched; -f replaces.
+        (c1 / "GAMES" / "README.TXT").write_bytes(b"mine")
+        res = run_in(lnk + ["get", "-r", "GAMES"], c1)
+        expect_failure("get -r onto existing files", res, 1, "openlnk", "4 files already exist in './GAMES'",
+                       hint="use -f to overwrite")
+        require("./GAMES/DOOM/DOOM.EXE" in res.stderr, "conflict list names the files", res)
+        require((c1 / "GAMES" / "README.TXT").read_bytes() == b"mine", "conflict: file unchanged", res)
+        res = run_in(lnk + ["get", "-r", "-f", "GAMES"], c1)
+        require(res.returncode == 0 and tree_snapshot(c1 / "GAMES") == expected, "get -r -f replaces", res)
+
+        # One conflict among new files: nothing at all is transferred before the check.
+        c2 = work / "c2"
+        (c2 / "GAMES").mkdir(parents=True)
+        (c2 / "GAMES" / "README.TXT").write_bytes(b"mine")
+        res = run_in(lnk + ["get", "-r", "GAMES"], c2)
+        expect_failure("get -r one conflict", res, 1, "openlnk", "1 file already exists in './GAMES'",
+                       hint="nothing has been downloaded")
+        require(sorted(p.name for p in (c2 / "GAMES").iterdir()) == ["README.TXT"], "conflict: nothing transferred", res)
+        # A file where a folder is needed: refused even with -f.
+        (c2 / "GAMES" / "DOOM").write_bytes(b"i am a file")
+        res = run_in(lnk + ["get", "-r", "-f", "GAMES"], c2)
+        expect_failure("get -r file/folder mismatch", res, 1, "openlnk", "cannot download into './GAMES'")
+        require("./GAMES/DOOM" in res.stderr and not (c2 / "GAMES" / "DATA").exists(), "mismatch listed", res)
+
+        # Target rules: existing folder -> inside it; new name -> the folder itself; missing parent -> 4.
+        c3 = work / "c3"
+        (c3 / "dl").mkdir(parents=True)
+        res = run_in(lnk + ["get", "-r", "GAMES", "dl"], c3)
+        require(res.returncode == 0 and tree_snapshot(c3 / "dl" / "GAMES") == expected, "get -r into an existing folder", res)
+        require("to dl/GAMES" in res.stderr, "result line names the target", res)
+        res = run_in(lnk + ["get", "-r", "GAMES", "dl/"], c3)
+        expect_failure("get -r into the same folder again", res, 1, "openlnk", "4 files already exist",
+                       hint="use -f")
+        res = run_in(lnk + ["get", "-r", "-o", "fresh", "GAMES/DOOM"], c3)
+        require(res.returncode == 0 and tree_snapshot(c3 / "fresh") == {
+            k[len("DOOM/"):]: v for k, v in expected.items() if k.startswith("DOOM/")
+        }, "get -r to a new name makes it the root", res)
+        res = run_in(lnk + ["get", "-r", "GAMES", "nodir/x"], c3)
+        expect_failure("get -r missing parent", res, 4, "openlnk", "cannot create 'nodir/x'")
+        res = run_in(lnk + ["get", "-r", "GAMES", "dl/GAMES/README.TXT"], c3)
+        expect_failure("get -r onto a file", res, 1, "openlnk", "'dl/GAMES/README.TXT' exists and is not a folder")
+        res = run_in(lnk + ["get", "-r", "GAMES", "-"], c3)
+        expect_failure("get -r to stdout", res, 2, "openlnk", "a folder cannot be written to standard output")
+        res = run_in(lnk + ["get", "-r", "NOSUCH"], c3)
+        expect_failure("get -r missing folder", res, 4, "openlnk", "folder not found: NOSUCH")
+        res = run_in(lnk + ["get", "-r", "/"], c3)
+        expect_failure("get -r whole drive without target", res, 2, "openlnk", "give a local folder", hint="get -r")
+
+        # A folder without -r; a file with -r is a plain get.
+        res = run_in(lnk + ["get", "GAMES"], c3)
+        expect_failure("get of a folder", res, 2, "openlnk", "'GAMES' is a folder", hint="use -r to download a folder")
+        require(not (c3 / "GAMES").exists(), "get of a folder created something", res)
+        c4 = work / "c4"
+        c4.mkdir()
+        res = run_in(lnk + ["get", "-r", "GAMES/README.TXT"], c4)
+        require(res.returncode == 0 and (c4 / "README.TXT").read_bytes() == b"read me\r\n"
+                and res.stderr.startswith("Downloaded README.TXT ("), "get -r of a file is a plain get", res)
+
+        # Quiet, verbose and the progress label.
+        c5 = work / "c5"
+        c5.mkdir()
+        res = run_in(lnk + ["-q", "get", "-r", "GAMES"], c5)
+        require(res.returncode == 0 and res.stdout == "" and res.stderr == "", "get -r -q prints nothing", res)
+        res = run_in(lnk + ["-q", "get", "-r", "GAMES"], c5)
+        expect_failure("get -r -q still reports errors", res, 1, "openlnk", "4 files already exist", hint="use -f")
+        c6 = work / "c6"
+        c6.mkdir()
+        res = run_in(lnk + ["-v", "get", "-r", "GAMES"], c6)
+        require(res.returncode == 0 and all(f in res.stderr for f in
+                ("./GAMES/README.TXT (", "./GAMES/DOOM/DOOM.EXE (", "./GAMES/DOOM/DATA/ZERO.TXT (0 B)")),
+                "get -r -v lists every file", res)
+        c7 = work / "c7"
+        c7.mkdir()
+        env = dict(os.environ, OPENLNK_PROGRESS="always")
+        res = subprocess.run(lnk + ["get", "-r", "GAMES"], capture_output=True, text=True, cwd=c7, env=env,
+                             timeout=CMD_TIMEOUT_S)
+        require(res.returncode == 0 and "(4/4) " in res.stderr and "100%" in res.stderr,
+                "get -r shows one bar with the file counter", res)
+
+        # Shell.
+        c8 = work / "c8"
+        c8.mkdir()
+        script = "get -r GAMES\nget -r GAMES\ncd GAMES\nget -r DOOM/DATA data\nget DOOM\nquit\n"
+        res = run_in(lnk + ["shell"], c8, input_text=script)
+        require(tree_snapshot(c8 / "GAMES") == expected, "shell get -r", res)
+        require(tree_snapshot(c8 / "data") == {"LEVEL1.DAT": binary[::-1][:33333], "ZERO.TXT": b""}, "shell get -r with cwd", res)
+        require("openlnk: error: 4 files already exist in './GAMES'" in res.stderr
+                and "openlnk: hint: use -r to download a folder" in res.stderr, "shell messages", res)
+        res = run_in(lnk + ["shell"], c8, input_text="help get\nquit\n")
+        require("get [-f] [-r] <remote-path>" in res.stdout and "-r, --recursive" in res.stdout, "shell help get", res)
+    finally:
+        stop_server(svr)
+    print("[Test J1] PASSED")
+
+
+def test_cli_tree_put(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J2: put -r, command line and shell."""
+    print("[Test J2] put -r (whole folders)...")
+    pipe_prefix = tmp_path / "tput_pipe"
+    share_dir = tmp_path / "tput_share"
+    share_dir.mkdir()
+    (share_dir / "FILE.TXT").write_bytes(b"a file")
+    svr = start_share_server(opensvr, pipe_prefix, share_dir)
+    try:
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        work = tmp_path / "tput_work"
+        work.mkdir()
+        binary = bytes((i * 71 + (i >> 5) * 29) & 0xFF for i in range(50001))
+        game = work / "mygame"
+        (game / "data" / "deep").mkdir(parents=True)
+        (game / "empty").mkdir()
+        (game / "run.bat").write_bytes(b"@echo off\r\n")
+        (game / "data" / "lvl1.dat").write_bytes(binary)
+        (game / "data" / "deep" / "x.bin").write_bytes(binary[::-1])
+        (game / "data" / "zero.txt").write_bytes(b"")
+        upper = tree_snapshot(game, upper=True)
+
+        res = run_in(lnk + ["put", "-r", "mygame"], work)
+        require(res.returncode == 0 and res.stdout == "", "put -r exit code and stdout", res)
+        require(re.fullmatch(r"Uploaded mygame \(4 files, 3 folders, [^)]+\) to [A-Z]:\\MYGAME\n", res.stderr) is not None,
+                "put -r result line", res)
+        require(tree_snapshot(share_dir / "MYGAME") == upper, "put -r: remote tree differs", res)
+
+        # Round trip.
+        rt = work / "roundtrip"
+        rt.mkdir()
+        res = run_in(lnk + ["get", "-r", "MYGAME"], rt)
+        require(res.returncode == 0 and tree_snapshot(rt / "MYGAME") == upper, "put -r then get -r round trip", res)
+
+        # Existing files: refused (listing them), nothing uploaded; -f merges.
+        (game / "new.txt").write_bytes(b"new")
+        res = run_in(lnk + ["put", "-r", "mygame"], work)
+        expect_failure("put -r onto existing files", res, 1, "openlnk", "4 files already exist on the DOS PC",
+                       hint="nothing has been uploaded")
+        require("MYGAME\\DATA\\LVL1.DAT" in res.stderr and not (share_dir / "MYGAME" / "NEW.TXT").exists(),
+                "conflict list; nothing uploaded", res)
+        res = run_in(lnk + ["put", "-r", "-f", "mygame"], work)
+        require(res.returncode == 0 and (share_dir / "MYGAME" / "NEW.TXT").read_bytes() == b"new"
+                and tree_snapshot(share_dir / "MYGAME") == tree_snapshot(game, upper=True), "put -r -f merges", res)
+
+        # Targets: existing folder -> inside; new name -> the folder itself; a file -> error; missing -> 4.
+        res = run_in(lnk + ["put", "-r", "mygame", "MYGAME/"], work)
+        require(res.returncode == 0 and (share_dir / "MYGAME" / "MYGAME" / "RUN.BAT").is_file(), "put -r into a folder", res)
+        res = run_in(lnk + ["put", "-r", "mygame", "NEWGAME"], work)
+        require(res.returncode == 0 and tree_snapshot(share_dir / "NEWGAME") == tree_snapshot(game, upper=True)
+                and "to " in res.stderr and "\\NEWGAME" in res.stderr, "put -r to a new name", res)
+        res = run_in(lnk + ["put", "-r", "mygame", "FILE.TXT"], work)
+        expect_failure("put -r onto a file", res, 1, "openlnk", "'FILE.TXT' is a file on the DOS PC")
+        res = run_in(lnk + ["put", "-r", "mygame", "NODIR/"], work)
+        expect_failure("put -r into a missing folder", res, 4, "openlnk", "folder not found: NODIR")
+        res = run_in(lnk + ["put", "-r", "nosuchdir"], work)
+        expect_failure("put -r missing local", res, 4, "openlnk", "local folder not found: nosuchdir")
+        res = run_in(lnk + ["put", "-r", "mygame/run.bat", "PLAIN.BAT"], work)
+        require(res.returncode == 0 and (share_dir / "PLAIN.BAT").read_bytes() == b"@echo off\r\n",
+                "put -r of a file is a plain put", res)
+        res = run_in(lnk + ["put", "mygame"], work)
+        expect_failure("put of a folder without -r", res, 2, "openlnk", "'mygame' is a folder",
+                       hint="use -r to upload a folder")
+
+        # Names are never mangled: everything is checked first, all offenders are listed.
+        before = sorted(p.name for p in share_dir.iterdir())
+        bad = work / "badtree"
+        (bad / "ok").mkdir(parents=True)
+        (bad / "ok" / "fine.txt").write_bytes(b"x")
+        (bad / "waytoolongname.txt").write_bytes(b"x")
+        (bad / "My File.txt").write_bytes(b"x")
+        (bad / "ok" / "a.b.c").write_bytes(b"x")
+        res = run_in(lnk + ["put", "-r", "badtree"], work)
+        expect_failure("put -r with invalid names", res, 2, "openlnk", "cannot upload 'badtree': 3 names cannot be used",
+                       hint="nothing has been uploaded")
+        require(all(n in res.stderr for n in ("badtree/waytoolongname.txt", "badtree/My File.txt", "badtree/ok/a.b.c")),
+                "all invalid paths are listed", res)
+        require(sorted(p.name for p in share_dir.iterdir()) == before, "invalid names: nothing uploaded", res)
+        res = run_in(lnk + ["put", "-r", "badtree", "BAD"], work)
+        require(res.returncode == 2 and not (share_dir / "BAD").exists(), "invalid names with a target", res)
+        # Too long a DOS path.
+        deep = work / "deeptree"
+        node = deep
+        for _ in range(8):
+            node = node / "LEVELDIR"
+            node.mkdir(parents=True)
+        (node / "f.txt").write_bytes(b"x")
+        res = run_in(lnk + ["put", "-r", "deeptree"], work)
+        expect_failure("put -r path too long", res, 2, "openlnk", "cannot upload 'deeptree'",
+                       hint="64 characters")
+        require("DOS path would be" in res.stderr and "characters" in res.stderr
+                and sorted(p.name for p in share_dir.iterdir()) == before, "long path message", res)
+        # Two names that become the same.
+        clash = work / "clashes"
+        clash.mkdir()
+        (clash / "probe").write_bytes(b"1")
+        if (clash / "PROBE").exists():
+            print("  (case-insensitive file system: skipping the name collision check)")
+        else:
+            (clash / "a.txt").write_bytes(b"1")
+            (clash / "A.TXT").write_bytes(b"2")
+            res = run_in(lnk + ["put", "-r", "clashes"], work)
+            expect_failure("put -r name collision", res, 2, "openlnk", "cannot upload 'clashes': 1 name cannot",
+                           hint="nothing has been uploaded")
+            require("clashes/A.TXT" in res.stderr and "clashes/a.txt" in res.stderr and "both become A.TXT" in res.stderr
+                    and sorted(p.name for p in share_dir.iterdir()) == before, "collision listed", res)
+
+        # Symbolic links are skipped with a warning and never followed.
+        links = work / "linktree"
+        (links / "sub").mkdir(parents=True)
+        (links / "real.txt").write_bytes(b"real")
+        (links / "sub" / "in.txt").write_bytes(b"in")
+        os.symlink("real.txt", links / "link.txt")
+        os.symlink("..", links / "sub" / "loop")
+        os.symlink(links / "sub", links / "dirlink")
+        res = run_in(lnk + ["put", "-r", "linktree"], work)
+        require(res.returncode == 0 and "openlnk: warning: skipped symbolic link: linktree/link.txt" in res.stderr
+                and "linktree/sub/loop" in res.stderr and "linktree/dirlink" in res.stderr, "symlink warnings", res)
+        require(tree_snapshot(share_dir / "LINKTREE") == {"REAL.TXT": b"real", "SUB": None, "SUB/IN.TXT": b"in"},
+                "symlinks are not uploaded or followed", res)
+        require("(2 files, 1 folder, " in res.stderr, "result line counts only what was uploaded", res)
+
+        # Quiet / verbose / progress label.
+        res = run_in(lnk + ["-q", "put", "-r", "-f", "mygame", "QUIET"], work)
+        require(res.returncode == 0 and res.stdout == "" and res.stderr == "", "put -r -q prints nothing", res)
+        res = run_in(lnk + ["-v", "put", "-r", "mygame", "VERB"], work)
+        require(res.returncode == 0 and "DATA\\DEEP\\X.BIN (" in res.stderr and "VERB\\RUN.BAT (" in res.stderr,
+                "put -r -v lists every file", res)
+        env = dict(os.environ, OPENLNK_PROGRESS="always")
+        res = subprocess.run(lnk + ["put", "-r", "mygame", "PROG"], capture_output=True, text=True, cwd=work, env=env,
+                             timeout=CMD_TIMEOUT_S)
+        require(res.returncode == 0 and "(5/5) " in res.stderr and "100%" in res.stderr,
+                "put -r shows one bar with the file counter", res)
+
+        # Shell: current folder as the default target, relative targets.
+        (share_dir / "SHDIR").mkdir()
+        script = "put -r mygame\ncd SHDIR\nput -r mygame\nput -r mygame inner\nput mygame\nquit\n"
+        res = run_in(lnk + ["shell"], work, input_text=script)
+        require(tree_snapshot(share_dir / "SHDIR" / "MYGAME") == tree_snapshot(game, upper=True)
+                and tree_snapshot(share_dir / "SHDIR" / "INNER") == tree_snapshot(game, upper=True),
+                "shell put -r: current folder and relative target", res)
+        require("openlnk: error: 5 files already exist on the DOS PC" in res.stderr, "shell put -r conflict", res)
+        require("openlnk: hint: use -r to upload a folder" in res.stderr, "shell put of a folder without -r", res)
+    finally:
+        stop_server(svr)
+    print("[Test J2] PASSED")
+
+
+def test_cli_tree_interrupt(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J3: Ctrl-C and a lost connection in the middle of get -r leave no partial file."""
+    print("[Test J3] get -r interrupted...")
+    for mode in ("sigint", "link lost"):
+        pipe_prefix = tmp_path / f"tint_pipe_{mode[:3]}"
+        share_dir = tmp_path / f"tint_share_{mode[:3]}"
+        big = share_dir / "BIG"
+        big.mkdir(parents=True)
+        rnd = random.Random(7)
+        for n in range(3):
+            (big / f"F{n}.BIN").write_bytes(rnd.randbytes(600 * 1024))
+        svr = start_share_server(opensvr, pipe_prefix, share_dir)
+        proc = None
+        try:
+            work = tmp_path / f"tint_work_{mode[:3]}"
+            work.mkdir()
+            proc = subprocess.Popen([str(openlnk), "--peer-pipe", str(pipe_prefix), "get", "-r", "BIG"], cwd=work,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.time() + 30
+            while time.time() < deadline and proc.poll() is None and not part_files(work):
+                time.sleep(0.005)
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                print(f"  ({mode}: the transfer finished before it could be interrupted; skipping)")
+                continue
+            if mode == "sigint":
+                proc.send_signal(signal.SIGINT)
+            else:
+                svr.kill()
+            out, err = proc.communicate(timeout=60)
+            expect = 1 if mode == "sigint" else 3
+            problems = []
+            if proc.returncode != expect:
+                problems.append(f"exit code {proc.returncode}, expected {expect}")
+            if "openlnk: error: " not in err or "openlnk: error: stopped at F" not in err:
+                problems.append("missing 'stopped at' error")
+            if mode == "sigint" and "interrupted" not in err:
+                problems.append("missing 'interrupted'")
+            if part_files(work):
+                problems.append(f"partial files left: {part_files(work)}")
+            if out != "":
+                problems.append("stdout is not empty")
+            if problems:
+                raise AssertionError(f"get -r {mode}: {'; '.join(problems)}\n{err}")
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            stop_server(svr)
+    # put -r: Ctrl-C stops at the current file, which is not left half written on the DOS PC.
+    pipe_prefix = tmp_path / "tint_pipe_put"
+    share_dir = tmp_path / "tint_share_put"
+    share_dir.mkdir()
+    src = tmp_path / "tint_up"
+    (src / "big").mkdir(parents=True)
+    rnd = random.Random(9)
+    for n in range(3):
+        (src / "big" / f"f{n}.bin").write_bytes(rnd.randbytes(600 * 1024))
+    svr = start_share_server(opensvr, pipe_prefix, share_dir)
+    proc = None
+    try:
+        proc = subprocess.Popen([str(openlnk), "--peer-pipe", str(pipe_prefix), "put", "-r", "big"], cwd=src,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 30
+        while time.time() < deadline and proc.poll() is None and not (share_dir / "BIG").exists():
+            time.sleep(0.01)
+        time.sleep(1.0)
+        if proc.poll() is not None:
+            proc.communicate()
+            print("  (put -r finished before it could be interrupted; skipping)")
+        else:
+            proc.send_signal(signal.SIGINT)
+            out, err = proc.communicate(timeout=60)
+            require_text(proc.returncode == 1 and "openlnk: error: interrupted" in err
+                         and "openlnk: error: stopped at F" in err and out == "",
+                         f"put -r SIGINT: exit {proc.returncode}\n{err}")
+            present = list((share_dir / "BIG").iterdir())
+            require_text(len(present) < 3, "put -r SIGINT: the transfer was not interrupted")
+            for f in present:
+                require_text(f.read_bytes() == (src / "big" / f.name.lower()).read_bytes(),
+                             f"put -r SIGINT: {f.name} on the share is not complete and identical")
+            require_text("stays on the DOS PC" in err, "put -r SIGINT: no note about what remains")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        stop_server(svr)
+    print("[Test J3] PASSED")
+
+
+
+def make_fat12_tree_image(path: Path, entries: list[tuple[bytes, bytes]]) -> None:
+    """A 1.44 MB FAT12 floppy with one folder TREE that holds the given (11-byte name, contents) files."""
+    make_fat12_floppy(path)
+    img = bytearray(path.read_bytes())
+
+    def set_fat(n: int, val: int) -> None:
+        for fat in (1, 10):
+            off = fat * 512 + (n * 3) // 2
+            raw = int.from_bytes(img[off:off + 2], "little")
+            raw = (raw & 0x000F) | (val << 4) if n & 1 else (raw & 0xF000) | val
+            img[off:off + 2] = raw.to_bytes(2, "little")
+
+    def dirent(name: bytes, attr: int, cluster: int, size: int) -> bytes:
+        assert len(name) == 11
+        e = bytearray(32)
+        e[0:11] = name
+        e[11] = attr
+        e[22:24] = ((12 << 11) | (30 << 5)).to_bytes(2, "little")
+        e[24:26] = (((2001 - 1980) << 9) | (2 << 5) | 3).to_bytes(2, "little")
+        e[26:28] = cluster.to_bytes(2, "little")
+        e[28:32] = size.to_bytes(4, "little")
+        return bytes(e)
+
+    data_start = 33  # 1 reserved + 2 * 9 FAT + 14 root sectors
+    img[19 * 512:19 * 512 + 32] = dirent(b"TREE       ", 0x10, 2, 0)
+    set_fat(2, 0xFFF)
+    folder = bytearray(dirent(b".          ", 0x10, 2, 0) + dirent(b"..         ", 0x10, 0, 0))
+    for n, (name, content) in enumerate(entries):
+        cl = 3 + n
+        assert len(content) <= 512
+        folder += dirent(name, 0x20, cl, len(content))
+        img[(data_start + cl - 2) * 512:(data_start + cl - 2) * 512 + len(content)] = content
+        set_fat(cl, 0xFFF)
+    assert len(folder) <= 512
+    img[data_start * 512:data_start * 512 + len(folder)] = folder
+    path.write_bytes(bytes(img))
+
+
+def test_cli_tree_raw_names(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J4: get -r with names from a damaged or foreign disk (taken from the raw directory bytes)."""
+    print("[Test J4] get -r with unusual names on the drive...")
+    cases = {
+        "evil": [(b"GOOD    TXT", b"good"), (b"../../PW.N ", b"pw"), (b"CON     TXT", b"con"),
+                 (b"NUL     DAT", b"nul")],
+        "same": [(b"FILE    TXT", b"one"), (b"file    TXT", b"two")],
+        "oem": [(b"GOOD    TXT", b"good"), (b"M\x9aLL    TXT", b"muell")],
+    }
+    for case, entries in cases.items():
+        image = tmp_path / f"raw_{case}.img"
+        make_fat12_tree_image(image, entries)
+        pfx = tmp_path / f"raw_pipe_{case}"
+        svr = subprocess.Popen([str(opensvr), "--pipe", str(pfx), "--image", str(image)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_for_fifos(pfx, svr)
+            lnk = [str(openlnk), "--peer-pipe", str(pfx)]
+            work = tmp_path / f"raw_work_{case}"
+            work.mkdir()
+            res = run_in(lnk + ["get", "-r", "TREE"], work)
+            if case == "evil":
+                expect_failure("get -r with unusable names", res, 2, "openlnk",
+                               "cannot download 'TREE': 3 names cannot be used as file names",
+                               hint="nothing has been downloaded")
+                require("TREE/../../PW" in res.stderr and "TREE/CON.TXT" in res.stderr
+                        and "TREE/NUL.DAT" in res.stderr and "GOOD.TXT" not in res.stderr, "offenders are listed", res)
+                require(list(work.iterdir()) == [], "nothing was created", res)
+                # Neither did anything get written next to the target.
+                require(not (work.parent / "PW.N").exists() and not (work.parent.parent / "PW.N").exists(),
+                        "nothing escaped the target folder", res)
+            elif case == "same":
+                expect_failure("get -r with names that become equal", res, 2, "openlnk", "cannot download 'TREE': 1 name cannot",
+                               hint="nothing has been downloaded")
+                require("become the same name here" in res.stderr and list(work.iterdir()) == [], "clash is reported", res)
+            elif sys.platform == "win32":
+                expect_failure("get -r with OEM bytes on Windows", res, 2, "openlnk", "cannot download 'TREE'")
+            else:
+                require(res.returncode == 0, "get -r with an OEM name", res)
+                require(sorted(p.name for p in (work / "TREE").iterdir()) == ["GOOD.TXT", "MÜLL.TXT"],
+                        "CP437 name is written as UTF-8", res)
+                require((work / "TREE" / "MÜLL.TXT").read_bytes() == b"muell", "OEM-named file contents", res)
+        finally:
+            stop_server(svr)
+    print("[Test J4] PASSED")
+
+
+def test_cli_shell_interrupt(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test J5: Ctrl-C in the shell stops only the running command."""
+    print("[Test J5] Ctrl-C inside the shell...")
+    pipe_prefix = tmp_path / "shint_pipe"
+    share_dir = tmp_path / "shint_share"
+    big = share_dir / "BIG"
+    big.mkdir(parents=True)
+    rnd = random.Random(11)
+    for n in range(3):
+        (big / f"F{n}.BIN").write_bytes(rnd.randbytes(600 * 1024))
+    (share_dir / "HELLO.TXT").write_bytes(b"hello")
+    svr = start_share_server(opensvr, pipe_prefix, share_dir)
+    proc = None
+    try:
+        work = tmp_path / "shint_work"
+        work.mkdir()
+        proc = subprocess.Popen([str(openlnk), "--peer-pipe", str(pipe_prefix), "shell"], cwd=work,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert proc.stdin is not None
+        proc.stdin.write("get -r BIG\n")
+        proc.stdin.flush()
+        deadline = time.time() + 30
+        while time.time() < deadline and proc.poll() is None and not part_files(work):
+            time.sleep(0.005)
+        if proc.poll() is not None:
+            proc.communicate()
+            print("  (the transfer finished before it could be interrupted; skipping)")
+            return
+        proc.send_signal(signal.SIGINT)
+        time.sleep(1.0)
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"the shell must survive Ctrl-C (exit {proc.returncode})\n{out}\n{err}")
+        proc.stdin.write("ls\n")
+        proc.stdin.flush()
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGINT)  # at the prompt: only a hint
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"the shell must survive Ctrl-C at the prompt (exit {proc.returncode})\n{out}\n{err}")
+        proc.stdin.write("get HELLO.TXT\nquit\n")
+        proc.stdin.flush()
+        out, err = proc.communicate(timeout=60)
+        require_text(proc.returncode == 0, f"shell exit code {proc.returncode}\n{err}")
+        require_text("interrupted" in err and "stopped at" in err, f"no 'interrupted' message\n{err}")
+        require_text("HELLO.TXT" in out and "BIG" in out, f"ls after Ctrl-C printed nothing\n{out}")
+        require_text("type 'quit' to leave the shell" in err, f"no hint at the prompt\n{err}")
+        require_text((work / "HELLO.TXT").read_bytes() == b"hello" and not part_files(work), "files after Ctrl-C")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        stop_server(svr)
+    print("[Test J5] PASSED")
+
 
 
 def test_cli_ls_info(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
@@ -1972,6 +2515,11 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_cli_quiet_output(opensvr, openlnk, tmp_path)
         test_cli_progress(opensvr, openlnk, tmp_path)
         test_cli_get_put(opensvr, openlnk, tmp_path)
+        test_cli_tree_get(opensvr, openlnk, tmp_path)
+        test_cli_tree_put(opensvr, openlnk, tmp_path)
+        test_cli_tree_interrupt(opensvr, openlnk, tmp_path)
+        test_cli_tree_raw_names(opensvr, openlnk, tmp_path)
+        test_cli_shell_interrupt(opensvr, openlnk, tmp_path)
         test_cli_ls_info(opensvr, openlnk, tmp_path)
         test_cli_info_drives(opensvr, openlnk, tmp_path)
         test_cli_shell_absolute_paths(opensvr, openlnk, tmp_path)

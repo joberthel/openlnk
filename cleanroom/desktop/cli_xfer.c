@@ -20,11 +20,13 @@
 #endif
 #include <windows.h>
 #include <io.h>
+#include <direct.h>
+#include <sys/utime.h>
 #else
 #include <unistd.h>
+#include <utime.h>
 #endif
 
-static int local_kind(const char *path);
 
 static int is_sep(char c) { return (c == '/') || (c == '\\'); }
 
@@ -70,6 +72,10 @@ int cli_xfer_parse_option(cli_xfer_args_t *a, int argc, char **argv, int *i) {
     }
     if ((strcmp(arg, "-f") == 0) || (strcmp(arg, "--force") == 0)) {
         a->force = 1;
+        return 1;
+    }
+    if ((strcmp(arg, "-r") == 0) || (strcmp(arg, "--recursive") == 0)) {
+        a->recursive = 1;
         return 1;
     }
     if ((strcmp(arg, "-o") == 0) || (strcmp(arg, "--out") == 0) || (strcmp(arg, "--in") == 0)) {
@@ -161,10 +167,16 @@ int cli_xfer_resolve(const cli_xfer_args_t *a, const char **src, const char **ds
     if ((*dst != NULL) && ((*dst)[0] == '\0')) {
         return xfer_usage(a, "%s", "the remote name is empty");
     }
-    if (local_kind(*src) == 2) {
+    if (cli_xfer_local_kind(*src) == 2) {
+        if (a->recursive) {
+            return 0; /* the folder name is checked when the whole tree is checked */
+        }
         cli_error_code(CLI_EXIT_USAGE, "'%s' is a folder", *src);
-        cli_hint("put uploads single files; give the name of a file");
+        cli_hint("use -r to upload a folder");
         return (int)CLI_EXIT_USAGE;
+    }
+    if (a->recursive && (cli_xfer_local_kind(*src) != 1)) {
+        return 0; /* a missing folder is reported by the command itself */
     }
     if (*dst == NULL) {
         char n83[16];
@@ -233,7 +245,7 @@ int cli_xfer_local_to_83(const char *local_path, char *out, size_t cap) {
 /* ---- Local side of a download ----------------------------------------------- */
 
 /* 0 = does not exist, 1 = regular file, 2 = directory, 3 = something else (device, pipe) */
-static int local_kind(const char *path) {
+int cli_xfer_local_kind(const char *path) {
 #if defined(_WIN32)
     /* stat() fails for "dir\" with a trailing separator; the attribute call does not. */
     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -256,6 +268,44 @@ static int local_kind(const char *path) {
         return 1;
     }
     return 3;
+#endif
+}
+
+int cli_xfer_make_dir(const char *path) {
+#if defined(_WIN32)
+    return (_mkdir(path) == 0) ? 0 : errno;
+#else
+    return (mkdir(path, 0777) == 0) ? 0 : errno;
+#endif
+}
+
+time_t cli_xfer_dos_time(unsigned year, unsigned month, unsigned day, unsigned hour, unsigned minute) {
+    struct tm tmv;
+    if ((month < 1U) || (month > 12U) || (day < 1U) || (day > 31U) || (year < 1980U) ||
+        (hour > 23U) || (minute > 59U)) {
+        return (time_t)-1;
+    }
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = (int)year - 1900;
+    tmv.tm_mon = (int)month - 1;
+    tmv.tm_mday = (int)day;
+    tmv.tm_hour = (int)hour;
+    tmv.tm_min = (int)minute;
+    tmv.tm_isdst = -1;
+    return mktime(&tmv);
+}
+
+static void apply_mtime(const char *path, time_t t) {
+#if defined(_WIN32)
+    struct _utimbuf ub;
+    ub.actime = t;
+    ub.modtime = t;
+    (void)_utime(path, &ub);
+#else
+    struct utimbuf ub;
+    ub.actime = t;
+    ub.modtime = t;
+    (void)utime(path, &ub);
 #endif
 }
 
@@ -328,8 +378,8 @@ int cli_xfer_sink_open(cli_xfer_sink_t *s, const char *local, const char *remote
             cli_error("file name too long");
             return (int)CLI_EXIT_FAILURE;
         }
-    } else if (cli_xfer_ends_with_sep(local) || (local_kind(local) == 2)) {
-        if (local_kind(local) != 2) {
+    } else if (cli_xfer_ends_with_sep(local) || (cli_xfer_local_kind(local) == 2)) {
+        if (cli_xfer_local_kind(local) != 2) {
             cli_error_code(CLI_EXIT_NOT_FOUND, "folder not found: %s", local);
             return (int)CLI_EXIT_NOT_FOUND;
         }
@@ -345,7 +395,7 @@ int cli_xfer_sink_open(cli_xfer_sink_t *s, const char *local, const char *remote
         }
     }
 
-    kind = local_kind(s->dest);
+    kind = cli_xfer_local_kind(s->dest);
     if (kind == 2) {
         cli_error("'%s' is a folder", s->dest);
         cli_hint("give a file name, or end the folder name with / to save inside it");
@@ -414,6 +464,9 @@ int cli_xfer_sink_close(cli_xfer_sink_t *s, int ok) {
             ok = 0;
         }
 #endif
+        if (ok && s->has_mtime) {
+            apply_mtime(s->dest, s->mtime);
+        }
     }
     if (!ok) {
         (void)remove(s->tmp); /* never leave a partial download behind */

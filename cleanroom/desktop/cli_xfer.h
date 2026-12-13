@@ -4,14 +4,15 @@
  * argument rules of `get` and `put`, and the local side of a download (where
  * the file goes, refusing to overwrite, temporary file + rename).
  *
- *   get <remote> [<local>]   (also: -o/--out <local>, -f/--force)
- *   put <local> [<remote>]   (also: -f/--force)
+ *   get <remote> [<local>]   (also: -o/--out <local>, -f/--force, -r/--recursive)
+ *   put <local> [<remote>]   (also: -f/--force, -r/--recursive)
  */
 #ifndef OPENLNK_DESKTOP_CLI_XFER_H
 #define OPENLNK_DESKTOP_CLI_XFER_H
 
 #include <stddef.h>
 #include <stdio.h>
+#include <time.h>
 
 typedef struct {
     const char *pos[2]; /* positional arguments after the command */
@@ -19,6 +20,7 @@ typedef struct {
     const char *out;    /* -o / --out */
     const char *in;     /* --in (legacy, put) */
     int force;          /* -f / --force */
+    int recursive;      /* -r / --recursive: a whole folder */
     const char *cmd;    /* "get" or "put", for hints */
     int ended;          /* "--" seen: everything after it is a positional argument */
     int in_shell;       /* hints refer to 'help <cmd>' instead of 'openlnk <cmd> --help' */
@@ -63,7 +65,17 @@ typedef struct {
     int use_temp;        /* write to `tmp`, rename to `dest` on success */
     char dest[1024];
     char tmp[1100];
+    int has_mtime;       /* set the modification time of the finished file ... */
+    time_t mtime;        /* ... to this */
 } cli_xfer_sink_t;
+
+/* 0 = does not exist, 1 = regular file, 2 = directory, 3 = something else. */
+int cli_xfer_local_kind(const char *path);
+/* Creates one folder (not its parents). Returns 0 or the errno value. */
+int cli_xfer_make_dir(const char *path);
+/* Local time from the date and time stored on the DOS PC; (time_t)-1 if the
+ * date is not set or invalid (month 0 or out of range). */
+time_t cli_xfer_dos_time(unsigned year, unsigned month, unsigned day, unsigned hour, unsigned minute);
 
 /* Chooses the destination: local == NULL -> `remote_name` in the current
  * directory; "-" -> stdout; an existing directory or a name ending in / or \

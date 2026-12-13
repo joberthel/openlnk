@@ -93,7 +93,7 @@ if(OPENLNK_BUILD_DESKTOP)
         message(STATUS "opensvr: embedding FXB.COM (${_fxb_size} bytes) from ${OPENLNK_FXB_COM}")
     endif()
 
-    add_executable(openlnk desktop/main_client.c desktop/cli_out.c desktop/cli_progress.c desktop/cli_xfer.c desktop/client_help.c desktop/client_view.c)
+    add_executable(openlnk desktop/main_client.c desktop/cli_out.c desktop/cli_progress.c desktop/cli_xfer.c desktop/cli_tree.c desktop/client_help.c desktop/client_view.c)
     target_link_libraries(openlnk PRIVATE openlnk_static)
 
     add_executable(openlnk-vector-check desktop/vector_check.c)

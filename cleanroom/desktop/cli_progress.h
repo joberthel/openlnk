@@ -24,6 +24,9 @@
 /* Starts a progress line. total_bytes == 0 means "total unknown": bytes and
  * rate are shown without a bar. Ends a previous display that is still active. */
 void cli_progress_begin(const char *label, uint64_t total_bytes);
+/* Changes the label of the running display (drawn with the next update); for
+ * one bar that covers several files. No-op when no display is active. */
+void cli_progress_set_label(const char *label);
 /* Reports the bytes processed so far (absolute, not a delta). */
 void cli_progress_update(uint64_t done_bytes);
 /* Finishes the display and clears the line so that following text starts

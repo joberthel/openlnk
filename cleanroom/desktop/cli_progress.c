@@ -379,6 +379,12 @@ void cli_progress_begin(const char *label, uint64_t total_bytes) {
     g_active = 1;
 }
 
+void cli_progress_set_label(const char *label) {
+    if (g_active) {
+        (void)snprintf(g_label, sizeof(g_label), "%s", (label != NULL) ? label : "");
+    }
+}
+
 void cli_progress_update(uint64_t done_bytes) {
     double now;
 

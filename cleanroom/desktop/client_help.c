@@ -72,32 +72,48 @@ static const help_entry_t k_commands[] = {
 
     { "get", NULL, SCOPE_BOTH,
       "Download a file",
-      "openlnk [options] get [-f] <remote-file> [<local>]",
-      "get [-f] <remote-file> [<local>]",
+      "openlnk [options] get [-f] [-r] <remote-path> [<local>]",
+      "get [-f] [-r] <remote-path> [<local>]",
       "Copies a file from the DOS PC to this computer.\n"
       "\n"
       "Without <local>, the file is saved in the current folder under its own\n"
       "name. If <local> is a folder (or ends with / or \\), the file is saved\n"
       "inside it. Use '-' to write the file to standard output instead.\n"
       "An existing file is never overwritten unless you give -f. The file\n"
-      "appears only when the download is complete.\n"
+      "appears only when the download is complete, with the date and time it\n"
+      "has on the DOS PC.\n"
+      "\n"
+      "With -r, a whole folder is downloaded with everything in it. It goes to\n"
+      "./<FOLDER> by default. If <local> is an existing folder, the folder is\n"
+      "created inside it; otherwise <local> becomes the new folder (like cp -r).\n"
+      "Existing folders are merged. Existing files are never overwritten unless\n"
+      "you give -f, and they are all checked before anything is downloaded.\n"
+      "A transfer that fails stops at that file and says how many were done.\n"
+      "Names on the DOS PC that cannot be used here (such as CON or names with\n"
+      "/ or : in them) are reported before anything is downloaded.\n"
+      "Without -r, a folder is an error. -v lists every file.\n"
       "\n"
       "Options:\n"
+      "  -r, --recursive    Download a folder with everything in it\n"
       "  -o, --out <local>  Same as giving <local> as an argument\n"
-      "  -f, --force        Replace <local> if it already exists\n",
+      "  -f, --force        Replace files that already exist\n",
       "  " PORT_EX " get C:/CONFIG.SYS\n"
       "  " PORT_EX " get C:/CONFIG.SYS config.bak\n"
       "  " PORT_EX " get D:/GAMES/README.TXT downloads/\n"
-      "  " PORT_EX " get -f C:/AUTOEXEC.BAT backup.bat\n",
+      "  " PORT_EX " get -f C:/AUTOEXEC.BAT backup.bat\n"
+      "  " PORT_EX " get -r D:/GAMES\n"
+      "  " PORT_EX " get -r D:/GAMES backup/\n",
       "  get CONFIG.SYS\n"
       "  get CONFIG.SYS config.bak\n"
       "  get D:\\GAMES\\README.TXT downloads/\n"
-      "  get -f AUTOEXEC.BAT backup.bat\n" },
+      "  get -f AUTOEXEC.BAT backup.bat\n"
+      "  get -r GAMES\n"
+      "  get -r D:\\GAMES backup/\n" },
 
     { "put", NULL, SCOPE_BOTH,
       "Upload a file",
-      "openlnk [options] put [-f] <local-file> [<remote>]",
-      "put [-f] <local-file> [<remote>]",
+      "openlnk [options] put [-f] [-r] <local-path> [<remote>]",
+      "put [-f] [-r] <local-path> [<remote>]",
       "Copies a file from this computer to the DOS PC.\n"
       "\n"
       "Without <remote>, the file goes into the root folder of the drive (in the\n"
@@ -107,16 +123,34 @@ static const help_entry_t k_commands[] = {
       "folder (or ends with / or \\), the file goes inside it.\n"
       "An existing file is never overwritten unless you give -f.\n"
       "\n"
+      "With -r, a whole folder is uploaded with everything in it. It goes to\n"
+      "<current folder>\\<FOLDER> in capital letters by default. If <remote> is an\n"
+      "existing folder, the folder is created inside it; otherwise <remote>\n"
+      "becomes the new folder. Existing folders are merged. Names are never\n"
+      "shortened: every file and folder must already have a valid DOS name and\n"
+      "no two names of a folder may become the same in capital letters\n"
+      "(a.txt and A.TXT), and a whole path may have 64 characters at most.\n"
+      "All of this and the existing files are checked before anything is\n"
+      "uploaded. Symbolic links and special files are skipped with a warning.\n"
+      "A transfer that fails (for example when the disk is full) stops at that\n"
+      "file and says how many were done. Without -r, a folder is an error.\n"
+      "-v lists every file.\n"
+      "\n"
       "Options:\n"
-      "  -f, --force        Replace <remote> if it already exists\n",
+      "  -r, --recursive    Upload a folder with everything in it\n"
+      "  -f, --force        Replace files that already exist\n",
       "  " PORT_EX " put notes.txt\n"
       "  " PORT_EX " put game.zip D:/GAMES/GAME.ZIP\n"
       "  " PORT_EX " put report.txt C:/DOCS/\n"
-      "  " PORT_EX " put -f longfilename.txt LONGFILE.TXT\n",
+      "  " PORT_EX " put -f longfilename.txt LONGFILE.TXT\n"
+      "  " PORT_EX " put -r mygame\n"
+      "  " PORT_EX " put -r mygame D:/GAMES/\n",
       "  put notes.txt\n"
       "  put game.zip GAMES\\GAME.ZIP\n"
       "  put report.txt DOCS\\\n"
-      "  put -f longfilename.txt LONGFILE.TXT\n" },
+      "  put -f longfilename.txt LONGFILE.TXT\n"
+      "  put -r mygame\n"
+      "  put -r mygame D:\\GAMES\\\n" },
 
     { "mkdir", NULL, SCOPE_BOTH,
       "Create a folder",
@@ -210,7 +244,8 @@ static const help_entry_t k_commands[] = {
     { "quit", "exit", SCOPE_SHELL,
       "Leave the shell",
       "quit", NULL,
-      "Closes the connection and leaves the shell (also: exit, Ctrl-D).\n",
+      "Closes the connection and leaves the shell (also: exit, Ctrl-D).\n"
+      "Ctrl-C stops the running command only; it does not leave the shell.\n",
       NULL,
       "  quit\n" }
 };
@@ -270,7 +305,8 @@ void client_help_print_full(FILE *out) {
           "  --force-echo         Slower but safer transfers for very old PCs\n"
           "                       (XT / 8250 serial chip)\n"
           "  -o, --out <file>     Local file (get, dump)\n"
-          "  -f, --force          Overwrite an existing file (get, put)\n"
+          "  -f, --force          Overwrite existing files (get, put)\n"
+          "  -r, --recursive      A whole folder with everything in it (get, put)\n"
           "  -l, --bytes          Exact sizes in bytes (ls)\n"
           "  --free               Always show the free space (info)\n"
           "  --in <file>          Input file (write-sector)\n"

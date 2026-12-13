@@ -33,6 +33,12 @@ typedef struct {
     unsigned int attr;
     uint32_t size;
     unsigned int year, month, day, hour, minute; /* month == 0: no date stored */
+    /* As stored on the drive; the name above is for display only (OEM bytes show as '?'). */
+    uint8_t raw83[11];
+    uint16_t cluster;
+    uint16_t dos_date, dos_time;
+    uint32_t entry_lba;     /* where the entry is stored */
+    uint16_t entry_off;
 } view_entry_t;
 
 typedef struct {
