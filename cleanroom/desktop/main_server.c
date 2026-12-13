@@ -38,11 +38,13 @@
 #include "openlnk/storage.h"
 #include "openlnk/version.h"
 #include "vfat_dir.h"
+#include "cli_out.h"
 
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
 #include "fxb_embedded.h"
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,7 +57,6 @@
 #include <windows.h>
 #include <signal.h>
 #else
-#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -124,8 +125,8 @@ static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, cons
     }
     port->fp = fopen(path, "ab");
     if (port->fp == NULL) {
-        fprintf(stderr, "[opensvr] ERROR: Cannot open LPT%u spool file '%s'\n",
-                (unsigned int)(lpt_index + 1U), path);
+        cli_error("cannot open LPT%u spool file '%s': %s",
+                  (unsigned int)(lpt_index + 1U), path, strerror(errno));
         port->present = false;
         return false;
     }
@@ -322,9 +323,7 @@ static bool file_drive_refresh_vbr(file_drive_slot_t *slot, bool keep_geometry) 
                 (fread(vbr, 1U, OLNK_SECTOR_SIZE, cand.fp) == OLNK_SECTOR_SIZE)) {
                 if (olnk_fat_parse_vbr(vbr, &probe) &&
                     (probe.bpb.bytes_per_sector != OLNK_SECTOR_SIZE)) {
-                    fprintf(
-                        stderr,
-                        "[opensvr] ERROR: MBR-partitioned image with %u-byte sectors is not supported\n",
+                    cli_error("MBR-partitioned image with %u-byte sectors is not supported",
                         (unsigned int)probe.bpb.bytes_per_sector
                     );
                     return false;
@@ -401,13 +400,17 @@ static bool file_drive_attach(
     }
 
     if (slot->fp == NULL) {
-        fprintf(stderr, "[opensvr] ERROR: Failed to open image '%s'\n", path);
+        if (errno == ENOENT) {
+            cli_error_code(CLI_EXIT_NOT_FOUND, "image file not found: %s", path);
+        } else {
+            cli_error("cannot open image '%s': %s", path, strerror(errno));
+        }
         return false;
     }
 
     fsize = file_get_size(slot->fp);
     if (fsize < (uint64_t)OLNK_SECTOR_SIZE) {
-        fprintf(stderr, "[opensvr] ERROR: Image '%s' is smaller than 512 bytes\n", path);
+        cli_error("image '%s' is smaller than 512 bytes, so it is not a disk image", path);
         fclose(slot->fp);
         slot->fp = NULL;
         return false;
@@ -426,7 +429,7 @@ static bool file_drive_attach(
 
     slot->data_bytes = fsize;
     if (!file_drive_refresh_vbr(slot, false)) {
-        fprintf(stderr, "[opensvr] ERROR: Could not read boot sector from '%s'\n", path);
+        cli_error("could not read the boot sector of '%s'; it must be a FAT12 or FAT16 disk image", path);
         fclose(slot->fp);
         slot->fp = NULL;
         return false;
@@ -458,6 +461,8 @@ static bool file_drive_attach(
     return true;
 }
 
+static bool file_drive_path_is_dir(const char *path);
+
 static bool file_drive_attach_dir(
     file_drive_set_t *set,
     uint8_t unit,
@@ -475,6 +480,18 @@ static bool file_drive_attach_dir(
         return false;
     }
 
+    if (!file_drive_path_is_dir(dir_path)) {
+        FILE *probe = fopen(dir_path, "rb");
+        if (probe != NULL) {
+            fclose(probe);
+            cli_error("not a folder: %s", dir_path);
+        } else if (errno == ENOENT) {
+            cli_error_code(CLI_EXIT_NOT_FOUND, "folder not found: %s", dir_path);
+        } else {
+            cli_error("cannot open folder '%s': %s", dir_path, strerror(errno));
+        }
+        return false;
+    }
     vfat = vfat_dir_open(dir_path, read_only, volume_label);
     if (vfat == NULL) {
         return false;
@@ -1246,13 +1263,17 @@ static int run_rcopy_over_transport(
     if (fxb_com_path != NULL) {
         FILE *fxb_fp = fopen(fxb_com_path, "rb");
         if (fxb_fp == NULL) {
-            fprintf(stderr, "[opensvr] ERROR: Failed to open FXB binary '%s'\n", fxb_com_path);
-            return 1;
+            if (errno == ENOENT) {
+                cli_error_code(CLI_EXIT_NOT_FOUND, "FXB.COM file not found: %s", fxb_com_path);
+            } else {
+                cli_error("cannot open FXB.COM file '%s': %s", fxb_com_path, strerror(errno));
+            }
+            return cli_fail();
         }
         fxb_len = fread(fxb_com_buf, 1U, sizeof(fxb_com_buf), fxb_fp);
         fclose(fxb_fp);
         if (fxb_len == 0U) {
-            fprintf(stderr, "[opensvr] ERROR: FXB binary '%s' is empty\n", fxb_com_path);
+            cli_error("FXB.COM file '%s' is empty", fxb_com_path);
             return 1;
         }
     } else {
@@ -1261,15 +1282,15 @@ static int run_rcopy_over_transport(
         memcpy(fxb_com_buf, g_fxb_embedded, fxb_len);
         fxb_com_path = "embedded FXB.COM";
 #else
-        fprintf(stderr, "[opensvr] ERROR: This opensvr build has no embedded FXB.COM; "
-                        "use --rcopy <FXB.COM> <file1> [file2...]\n");
-        return 2;
+        (void)cli_usage_error("this opensvr build has no embedded FXB.COM");
+        cli_hint("use --rcopy <FXB.COM> <file1> [file2...]");
+        return (int)CLI_EXIT_USAGE;
 #endif
     }
 
     st = olnk_rcopy_sender_init(&sender, tr);
     if (st != OLNK_OK) {
-        fprintf(stderr, "[opensvr] ERROR: /RCOPY sender init failed (status=%d)\n", (int)st);
+        cli_error("--rcopy could not start (status %d)", (int)st);
         return 1;
     }
 
@@ -1280,15 +1301,16 @@ static int run_rcopy_over_transport(
     st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
     if (st != OLNK_OK) {
         if (st == OLNK_ERR_CHECKSUM_MISMATCH) {
-            fprintf(stderr, "[opensvr] ERROR: /RCOPY could not upload FXB.COM intact (read-back differed 3 times).\n"
-                            "[opensvr]        On the DOS PC, run MODE COM1:2400,N,8,1,P (the ,P matters) before CTTY COM1.\n");
+            cli_error("--rcopy could not upload FXB.COM intact (read-back differed 3 times)");
+            cli_hint("on the DOS PC, run MODE COM1:2400,N,8,1,P (the ,P matters) before CTTY COM1");
         } else if (st == OLNK_ERR_HAL_TIMEOUT) {
-            fprintf(stderr, "[opensvr] ERROR: /RCOPY got no answer from the DOS prompt at 2400 bps.\n"
-                            "[opensvr]        On the DOS PC, run MODE COM1:2400,N,8,1,P and CTTY COM1 first.\n");
+            cli_error_code(CLI_EXIT_CONNECT, "--rcopy got no answer from the DOS prompt at 2400 bps");
+            cli_hint("on the DOS PC, run MODE COM1:2400,N,8,1,P and CTTY COM1 first, "
+                     "and check the null-modem cable");
         } else {
-            fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 1 failed (status=%d)\n", (int)st);
+            cli_error("--rcopy failed while sending FXB.COM (status %d)", (int)st);
         }
-        return 1;
+        return cli_fail();
     }
 
     if (verbose) {
@@ -1296,8 +1318,8 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase2_begin(&sender);
     if (st != OLNK_OK) {
-        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 2 ping failed (status=%d)\n", (int)st);
-        return 1;
+        cli_error_code(CLI_EXIT_CONNECT, "--rcopy: FXB.COM on the DOS PC does not answer (status %d)", (int)st);
+        return cli_fail();
     }
 
     for (k = 0U; k < file_count; ++k) {
@@ -1311,14 +1333,18 @@ static int run_rcopy_over_transport(
         olnk_fxb_header_t hdr;
 
         if (fp == NULL) {
-            fprintf(stderr, "[opensvr] ERROR: Failed to open file '%s'\n", file_paths[k]);
-            return 1;
+            if (errno == ENOENT) {
+                cli_error_code(CLI_EXIT_NOT_FOUND, "file not found: %s", file_paths[k]);
+            } else {
+                cli_error("cannot open '%s': %s", file_paths[k], strerror(errno));
+            }
+            return cli_fail();
         }
         fsize64 = file_get_size(fp);
         if (fsize64 > (uint64_t)0xFFFFFFFFUL) {
-            fprintf(stderr, "[opensvr] ERROR: File '%s' exceeds 4 GiB DOS limit\n", file_paths[k]);
+            cli_error("file '%s' exceeds the 4 GiB DOS limit", file_paths[k]);
             fclose(fp);
-            return 1;
+            return cli_fail();
         }
         fsize = (uint32_t)fsize64;
 #if !defined(_WIN32)
@@ -1327,9 +1353,9 @@ static int run_rcopy_over_transport(
         if (_fseeki64(fp, 0LL, SEEK_SET) != 0)
 #endif
         {
-            fprintf(stderr, "[opensvr] ERROR: Failed to seek file '%s'\n", file_paths[k]);
+            cli_error("cannot read '%s'", file_paths[k]);
             fclose(fp);
-            return 1;
+            return cli_fail();
         }
         rcopy_extract_dos_name(file_paths[k], dos_name, sizeof(dos_name));
         rcopy_file_dos_timestamp(file_paths[k], &dtime, &ddate);
@@ -1359,16 +1385,16 @@ static int run_rcopy_over_transport(
             st = olnk_rcopy_send_file_end(&sender, &hdr);
         }
         if (st != OLNK_OK) {
-            fprintf(stderr, "[opensvr] ERROR: /RCOPY transfer failed for '%s' (status=%d)\n",
-                    file_paths[k], (int)st);
-            return 1;
+            cli_error("transfer of '%s' failed (status %d)",
+                      file_paths[k], (int)st);
+            return cli_fail();
         }
     }
 
     st = olnk_rcopy_phase2_done(&sender);
     if (st != OLNK_OK) {
-        fprintf(stderr, "[opensvr] ERROR: /RCOPY FXB_DONE failed (status=%d)\n", (int)st);
-        return 1;
+        cli_error("--rcopy could not finish the transfer (status %d)", (int)st);
+        return cli_fail();
     }
 
     if (verbose) {
@@ -1376,8 +1402,8 @@ static int run_rcopy_over_transport(
     }
     st = olnk_rcopy_phase3_restore(&sender);
     if (st != OLNK_OK) {
-        fprintf(stderr, "[opensvr] ERROR: /RCOPY Phase 3 failed (status=%d)\n", (int)st);
-        return 1;
+        cli_error("--rcopy could not restore the DOS console (status %d)", (int)st);
+        return cli_fail();
     }
 
     fprintf(stderr, "[opensvr] /RCOPY complete: %lu file(s) transferred.\n",
@@ -1534,8 +1560,9 @@ static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
     HANDLE h;
 
     if (!win32_normalize_com_port(port_path, norm, sizeof(norm))) {
-        fprintf(stderr, "[opensvr] ERROR: Invalid serial port '%s'\n",
-                (port_path != NULL) ? port_path : "");
+        cli_error_code(CLI_EXIT_USAGE, "invalid serial port '%s'",
+                       (port_path != NULL) ? port_path : "");
+        cli_hint("use a name like COM1");
         return false;
     }
     h = CreateFileA(
@@ -1548,14 +1575,13 @@ static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
         NULL
     );
     if (h == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "[opensvr] ERROR: CreateFileA(%s) failed (err=%lu)\n",
-                norm, (unsigned long)GetLastError());
+        (void)cli_port_open_failed(norm);
         return false;
     }
     (void)SetupComm(h, 4096UL, 4096UL);
     if (!win32_serial_configure(h, 9600UL)) {
-        fprintf(stderr, "[opensvr] ERROR: SetCommState(%s) failed (err=%lu)\n",
-                norm, (unsigned long)GetLastError());
+        cli_error_code(CLI_EXIT_CONNECT, "cannot configure serial port '%s' (Windows error %lu)",
+                       norm, (unsigned long)GetLastError());
         CloseHandle(h);
         return false;
     }
@@ -1592,20 +1618,21 @@ static int run_win32_server(
     win32_hal_t hal;
     olnk_transport_t tr;
     uint64_t last_ms;
+    int exit_code = 0;
 
     (void)pace_us;
     if (pipe_prefix != NULL) {
-        fprintf(stderr, "[opensvr] --pipe mode is POSIX-only (Linux/macOS); use --port COMx on Windows.\n");
-        return 1;
+        (void)cli_usage_error("--pipe is only available on Linux and macOS");
+        cli_hint("use --port COMx on Windows");
+        return (int)CLI_EXIT_USAGE;
     }
     if (port_path == NULL) {
-        fprintf(stderr, "[opensvr] ERROR: Specify --port <COMx>.\n");
-        return 2;
+        return cli_usage_error("no serial port given (use --port <COMx>)");
     }
 
     hal.h = INVALID_HANDLE_VALUE;
     if (!win32_open_serial(port_path, &hal)) {
-        return 1;
+        return cli_fail();
     }
 
     tr.read = win32_hal_read;
@@ -1647,7 +1674,8 @@ static int run_win32_server(
         last_ms = now_ms;
 
         if (n < 0) {
-            fprintf(stderr, "[opensvr] Fatal transport read error, exiting.\n");
+            cli_error_code(CLI_EXIT_CONNECT, "lost the connection to the serial port");
+            exit_code = (int)CLI_EXIT_CONNECT;
             break;
         }
         if (n > 0) {
@@ -1670,7 +1698,7 @@ static int run_win32_server(
         (unsigned long)srv.link.frames_rx_err
     );
     win32_close_hal(&hal);
-    return 0;
+    return exit_code;
 }
 
 static int run_win32_rcopy(
@@ -1688,17 +1716,17 @@ static int run_win32_rcopy(
 
     (void)pace_us;
     if (pipe_prefix != NULL) {
-        fprintf(stderr, "[opensvr] --pipe mode is POSIX-only (Linux/macOS); use --port COMx on Windows.\n");
-        return 1;
+        (void)cli_usage_error("--pipe is only available on Linux and macOS");
+        cli_hint("use --port COMx on Windows");
+        return (int)CLI_EXIT_USAGE;
     }
     if (port_path == NULL) {
-        fprintf(stderr, "[opensvr] ERROR: Specify --port <COMx> with --rcopy.\n");
-        return 2;
+        return cli_usage_error("--rcopy needs a serial port (use --port <COMx>)");
     }
 
     hal.h = INVALID_HANDLE_VALUE;
     if (!win32_open_serial(port_path, &hal)) {
-        return 1;
+        return cli_fail();
     }
 
     tr.read = win32_hal_read;
@@ -1881,11 +1909,11 @@ static bool ensure_fifo(const char *path) {
         if (S_ISFIFO(st.st_mode)) {
             return true;
         }
-        fprintf(stderr, "[opensvr] ERROR: Path exists and is not a FIFO: %s\n", path);
+        cli_error_code(CLI_EXIT_CONNECT, "path exists and is not a named pipe: %s", path);
         return false;
     }
     if (mkfifo(path, 0600) != 0) {
-        fprintf(stderr, "[opensvr] ERROR: mkfifo(%s) failed: %s\n", path, strerror(errno));
+        cli_error_code(CLI_EXIT_CONNECT, "cannot create named pipe %s: %s", path, strerror(errno));
         return false;
     }
     return true;
@@ -1897,7 +1925,7 @@ static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
     uint8_t drain[256];
 
     if (strlen(prefix) + 8U >= sizeof(in_path)) {
-        fprintf(stderr, "[opensvr] ERROR: Pipe prefix too long\n");
+        cli_error_code(CLI_EXIT_USAGE, "pipe prefix is too long");
         return false;
     }
 
@@ -1911,12 +1939,12 @@ static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
 
     hal->rx_fd = open(out_path, O_RDWR | O_NONBLOCK);
     if (hal->rx_fd < 0) {
-        fprintf(stderr, "[opensvr] ERROR: open(%s) failed: %s\n", out_path, strerror(errno));
+        cli_error_code(CLI_EXIT_CONNECT, "cannot open %s: %s", out_path, strerror(errno));
         return false;
     }
     hal->tx_fd = open(in_path, O_RDWR | O_NONBLOCK);
     if (hal->tx_fd < 0) {
-        fprintf(stderr, "[opensvr] ERROR: open(%s) failed: %s\n", in_path, strerror(errno));
+        cli_error_code(CLI_EXIT_CONNECT, "cannot open %s: %s", in_path, strerror(errno));
         close(hal->rx_fd);
         hal->rx_fd = -1;
         return false;
@@ -1935,11 +1963,11 @@ static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
 static bool posix_open_serial(const char *port_path, posix_hal_t *hal) {
     int fd = open(port_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
-        fprintf(stderr, "[opensvr] ERROR: open(%s) failed: %s\n", port_path, strerror(errno));
+        (void)cli_port_open_failed(port_path);
         return false;
     }
     if (!posix_serial_configure(fd, 9600UL)) {
-        fprintf(stderr, "[opensvr] WARN: termios configuration skipped on %s (%s)\n",
+        cli_warn("could not configure %s (%s); continuing with default settings",
                 port_path, strerror(errno));
     }
     (void)tcflush(fd, TCIOFLUSH);
@@ -1978,6 +2006,7 @@ static int run_posix_server(
     posix_hal_t hal;
     olnk_transport_t tr;
     uint64_t last_ms;
+    int exit_code = 0;
 
     hal.rx_fd = -1;
     hal.tx_fd = -1;
@@ -1987,15 +2016,14 @@ static int run_posix_server(
 
     if (pipe_prefix != NULL) {
         if (!posix_open_pipe(pipe_prefix, &hal)) {
-            return 1;
+            return cli_fail();
         }
     } else if (port_path != NULL) {
         if (!posix_open_serial(port_path, &hal)) {
-            return 1;
+            return cli_fail();
         }
     } else {
-        fprintf(stderr, "[opensvr] ERROR: Specify --port <tty/pty> or --pipe <prefix>.\n");
-        return 2;
+        return cli_usage_error("no serial port given (use --port <device>)");
     }
 
     tr.read = posix_hal_read;
@@ -2038,7 +2066,8 @@ static int run_posix_server(
         last_ms = now_ms;
 
         if (n < 0) {
-            fprintf(stderr, "[opensvr] Fatal transport read error, exiting.\n");
+            cli_error_code(CLI_EXIT_CONNECT, "lost the connection to the serial port");
+            exit_code = (int)CLI_EXIT_CONNECT;
             break;
         }
         if (n > 0) {
@@ -2062,7 +2091,7 @@ static int run_posix_server(
         (unsigned long)srv.link.frames_rx_err
     );
     posix_close_hal(&hal);
-    return 0;
+    return exit_code;
 }
 
 static int run_posix_rcopy(
@@ -2086,15 +2115,14 @@ static int run_posix_rcopy(
 
     if (pipe_prefix != NULL) {
         if (!posix_open_pipe(pipe_prefix, &hal)) {
-            return 1;
+            return cli_fail();
         }
     } else if (port_path != NULL) {
         if (!posix_open_serial(port_path, &hal)) {
-            return 1;
+            return cli_fail();
         }
     } else {
-        fprintf(stderr, "[opensvr] ERROR: Specify --port <tty/pty> or --pipe <prefix> with --rcopy.\n");
-        return 2;
+        return cli_usage_error("--rcopy needs a serial port (use --port <device>)");
     }
 
     tr.read = posix_hal_read;
@@ -2140,6 +2168,21 @@ static bool rcopy_is_fxb_path(const char *path) {
 }
 #endif
 
+/* True for options that take a value (tells "missing value" from "unknown option"). */
+static bool option_needs_value(const char *arg) {
+    static const char *const names[] = {
+        "--port", "--pipe", "--image", "--dir", "--label", "--lpt1", "--lpt2", "--lpt3",
+        "--drive", "--baud", "--pace-us", "--idle-timeout", "--rcopy"
+    };
+    size_t n;
+    for (n = 0U; n < (sizeof(names) / sizeof(names[0])); ++n) {
+        if (strcmp(arg, names[n]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void print_usage(void) {
     printf("opensvr (libopenlnk %s — MS-DOS 6.22 INTERSVR clean-room server)\n",
            OLNK_VERSION_STRING);
@@ -2172,6 +2215,7 @@ static void print_usage(void) {
     printf("  --pace-us <us>       Per-byte TX delay in microseconds for --pipe mode (default: 0)\n");
     printf("  --idle-timeout <ms>  Idle high-baud drop to 9600 bps in ms (default: 60000, 0=off)\n");
     printf("  --verbose, -v        Log sync, baud negotiation, and RPC events to stderr\n");
+    printf("\n%s", CLI_EXIT_STATUS_HELP);
 }
 
 int main(int argc, char **argv) {
@@ -2201,6 +2245,7 @@ int main(int argc, char **argv) {
     int i;
     size_t k;
 
+    cli_set_program("opensvr");
     memset(&drives, 0, sizeof(drives));
     memset(&printers, 0, sizeof(printers));
 
@@ -2255,8 +2300,7 @@ int main(int argc, char **argv) {
                     c = (char)(c - 'a' + 'A');
                 }
                 if ((c < 'A') || (c > 'Z')) {
-                    fprintf(stderr, "[opensvr] ERROR: Invalid drive letter in '%s'\n", spec);
-                    return 2;
+                    return cli_usage_error("invalid drive letter in '%s'", spec);
                 }
                 u = (uint8_t)(c - 'A');
                 if (image_count < OLNK_MAX_DRIVES) {
@@ -2266,14 +2310,15 @@ int main(int argc, char **argv) {
                     image_count += 1U;
                 }
             } else {
-                fprintf(stderr, "[opensvr] ERROR: Expected --drive <L>:<path>, got '%s'\n", spec);
-                return 2;
+                return cli_usage_error("expected --drive <L>:<path>, got '%s'", spec);
             }
         } else if ((strcmp(argv[i], "--baud") == 0) && ((i + 1) < argc)) {
             max_baud = (uint32_t)strtoul(argv[++i], NULL, 10);
             if (!olnk_bps_to_baud_index(max_baud, &max_baud_idx)) {
-                fprintf(stderr, "[opensvr] ERROR: Unsupported baud rate %lu\n", (unsigned long)max_baud);
-                return 2;
+                cli_error_code(CLI_EXIT_USAGE, "unsupported baud rate %lu", (unsigned long)max_baud);
+                cli_hint("use one of 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200");
+                cli_hint("run 'opensvr --help' for usage");
+                return (int)CLI_EXIT_USAGE;
             }
         } else if (strcmp(argv[i], "--read-only") == 0) {
             read_only = true;
@@ -2305,17 +2350,23 @@ int main(int argc, char **argv) {
                 }
             }
             if (rcopy_file_count == 0U) {
-                fprintf(stderr, "[opensvr] ERROR: --rcopy requires at least one file to copy\n");
-                return 2;
+                return cli_usage_error("--rcopy needs at least one file to send");
             }
         } else {
-            fprintf(stderr, "[opensvr] ERROR: Unknown or incomplete argument '%s'\n", argv[i]);
-            print_usage();
-            return 2;
+            if (argv[i][0] != '-') {
+                return cli_usage_error("unexpected argument '%s'", argv[i]);
+            }
+            if (option_needs_value(argv[i])) {
+                return cli_usage_error("option '%s' needs a value", argv[i]);
+            }
+            return cli_usage_error("unknown option '%s'", argv[i]);
         }
     }
 
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
+        if (argc > 1) {
+            return cli_usage_error("no serial port given (use --port <device>)");
+        }
         print_usage();
         return 0;
     }
@@ -2345,15 +2396,14 @@ int main(int argc, char **argv) {
     }
 
     if ((image_count == 0U) && !has_lpt) {
-        fprintf(stderr, "[opensvr] ERROR: Attach at least one drive (--dir/--image/--drive) or printer (--lpt1..3).\n");
-        return 2;
+        return cli_usage_error("nothing to share (use --dir <folder>, --image <file> or --lpt1 <file>)");
     }
 
     for (k = 0U; k < OLNK_MAX_LPTS; ++k) {
         if (lpt_paths[k] != NULL) {
             if (!file_printer_attach(&printers, (uint8_t)k, lpt_paths[k])) {
                 file_printer_set_close(&printers);
-                return 1;
+                return cli_fail();
             }
         }
     }
@@ -2365,7 +2415,7 @@ int main(int argc, char **argv) {
         if (!ok) {
             file_drive_set_close(&drives);
             file_printer_set_close(&printers);
-            return 1;
+            return cli_fail();
         }
     }
 

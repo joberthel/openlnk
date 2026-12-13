@@ -256,14 +256,14 @@ static void vfat_warn_collision(const char *host_path) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: further host path collision warnings suppressed\n");
+            fprintf(stderr, "opensvr: warning: further host path collision warnings suppressed\n");
         }
         return;
     }
     snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
     seen_count += 1U;
     fprintf(stderr,
-            "opensvr: DOS entry for '%s' not synced: host path is occupied (symlink or host-created entry) "
+            "opensvr: warning: DOS entry for '%s' not synced: host path is occupied (symlink or host-created entry) "
             "or cannot be created; it will be replaced by the host view\n",
             host_path);
 }
@@ -282,13 +282,13 @@ static void vfat_warn_write_failed(const char *host_path) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: further host write failure warnings suppressed\n");
+            fprintf(stderr, "opensvr: warning: further host write failure warnings suppressed\n");
         }
         return;
     }
     snprintf(seen[seen_count], VFAT_MAX_PATH, "%s", host_path);
     seen_count += 1U;
-    fprintf(stderr, "opensvr: could not write DOS file to host path '%s'\n", host_path);
+    fprintf(stderr, "opensvr: warning: could not write DOS file to host path '%s'\n", host_path);
 }
 
 static FILE *vfat_open_new_tmp(const char *tmp_path) {
@@ -725,13 +725,13 @@ static void vfat_warn_bad_name(const char *dos) {
     if (seen_count >= 16U) {
         if (!suppressed_notice) {
             suppressed_notice = true;
-            fprintf(stderr, "opensvr: further unsupported DOS name warnings suppressed\n");
+            fprintf(stderr, "opensvr: warning: further unsupported DOS name warnings suppressed\n");
         }
         return;
     }
     memcpy(seen[seen_count], shown, k + 1U);
     seen_count += 1U;
-    fprintf(stderr, "opensvr: DOS entry '%s' not synced: name is not portable to the host "
+    fprintf(stderr, "opensvr: warning: DOS entry '%s' not synced: name is not portable to the host "
                     "(reserved, special or non-ASCII character)\n", shown);
 }
 
@@ -1169,7 +1169,7 @@ static uint16_t vfat_populate_dir(
         max_entries = VFAT_ROOT_ENTRIES;
         if (count > (VFAT_ROOT_ENTRIES - 1U)) {
             fprintf(stderr,
-                    "opensvr: '%s': the FAT16 root directory holds 511 entries; "
+                    "opensvr: warning: '%s': the FAT16 root directory holds 511 entries; "
                     "%lu entries are not visible to DOS\n",
                     drv->root_path, (unsigned long)(count - (VFAT_ROOT_ENTRIES - 1U)));
         }
@@ -1391,7 +1391,7 @@ static bool vfat_rebuild_from_host(vfat_dir_drive_t *drv) {
     (void)vfat_populate_dir(drv, drv->root_path, "", 0U, true, 0U);
     if (drv->skipped_entries > 0U) {
         fprintf(stderr,
-                "opensvr: '%s': %lu entries (%lu MiB) do not fit into the virtual FAT16 drive "
+                "opensvr: warning: '%s': %lu entries (%lu MiB) do not fit into the virtual FAT16 drive "
                 "and are not visible to DOS\n",
                 drv->root_path, (unsigned long)drv->skipped_entries,
                 (unsigned long)(drv->skipped_bytes >> 20));
@@ -2120,13 +2120,14 @@ vfat_dir_drive_t *vfat_dir_open(
     const char *base_name;
 
     if (!vfat_path_is_dir(root_path)) {
-        fprintf(stderr, "[opensvr] ERROR: Not a directory: '%s'\n",
+        fprintf(stderr, "opensvr: error: not a folder: '%s'\n",
                 (root_path != NULL) ? root_path : "");
         return NULL;
     }
 
     drv = (vfat_dir_drive_t *)calloc(1U, sizeof(vfat_dir_drive_t));
     if (drv == NULL) {
+        fprintf(stderr, "opensvr: error: out of memory\n");
         return NULL;
     }
 
@@ -2173,6 +2174,7 @@ vfat_dir_drive_t *vfat_dir_open(
     }
 
     if (!vfat_rebuild_from_host(drv)) {
+        fprintf(stderr, "opensvr: error: out of memory while reading the folder '%s'\n", root_path);
         free(drv);
         return NULL;
     }

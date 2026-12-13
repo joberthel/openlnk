@@ -17,11 +17,11 @@ all: libopenlnk.a opensvr openlnk openlnk-vector-check test_libopenlnk test_dos_
 libopenlnk.a: $(CORE_OBJS)
 	$(AR) rcs $@ $(CORE_OBJS)
 
-opensvr: desktop/main_server.c desktop/vfat_dir.c include/openlnk/version.h libopenlnk.a
-	$(CC) $(CFLAGS) $(INCLUDES) desktop/main_server.c desktop/vfat_dir.c libopenlnk.a -o $@
+opensvr: desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_out.h include/openlnk/version.h libopenlnk.a
+	$(CC) $(CFLAGS) $(INCLUDES) desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c libopenlnk.a -o $@
 
-openlnk: desktop/main_client.c include/openlnk/version.h libopenlnk.a
-	$(CC) $(CFLAGS) $(INCLUDES) desktop/main_client.c libopenlnk.a -o $@
+openlnk: desktop/main_client.c desktop/cli_out.c desktop/cli_out.h include/openlnk/version.h libopenlnk.a
+	$(CC) $(CFLAGS) $(INCLUDES) desktop/main_client.c desktop/cli_out.c libopenlnk.a -o $@
 
 openlnk-vector-check: desktop/vector_check.c libopenlnk.a
 	$(CC) $(CFLAGS) $(INCLUDES) desktop/vector_check.c libopenlnk.a -o $@

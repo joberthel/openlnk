@@ -8,8 +8,10 @@ Uses Python 3 standard library only.
   * Test C: Read-only (--read-only) enforcement E2E
   * Test D: FAT write (--dir RW: mkdir -> put -> ls -> get -> rm) E2E
   * Test E: --rcopy bootstrap + Burst-mode FXB transfer against mock DOS peer E2E
+  * Test F: error format on stderr and exit codes over a working pipe connection
 - Windows (win32):
   * --version and --self-test verification for opensvr.exe and openlnk.exe
+  * Error format and exit codes that need no connection (usage errors, missing port)
 """
 
 from __future__ import annotations
@@ -578,6 +580,226 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
     print("[Test E] PASSED")
 
 
+def run_cli(cmd: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a command and return the result whatever its exit status is."""
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT_S, input=input_text)
+
+
+def expect_failure(
+    what: str,
+    proc: subprocess.CompletedProcess[str],
+    code: int,
+    prog: str,
+    first_line: str,
+    *,
+    hint: str | None = None,
+) -> None:
+    """Assert exit code, empty stdout, and `<prog>: error: ...` (+ optional hint) on stderr."""
+    problems = []
+    if proc.returncode != code:
+        problems.append(f"exit code {proc.returncode}, expected {code}")
+    if proc.stdout != "":
+        problems.append("stdout is not empty")
+    # Progress/status lines may precede the error, so locate the error line.
+    lines = proc.stderr.splitlines()
+    err_idx = next((n for n, line in enumerate(lines) if line.startswith(f"{prog}: error: {first_line}")), None)
+    if err_idx is None:
+        problems.append(f"no stderr line starting with '{prog}: error: {first_line}'")
+        err_idx = len(lines)
+    if hint is None:
+        if any(line.startswith(f"{prog}: hint:") for line in lines):
+            problems.append("unexpected hint line")
+    elif not any(line.startswith(f"{prog}: hint:") and hint in line for line in lines[err_idx + 1:]):
+        problems.append(f"missing '{prog}: hint: ...{hint}...' line after the error")
+    if problems:
+        raise AssertionError(
+            f"{what}: {'; '.join(problems)}\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+        )
+
+
+def check_cli_errors_without_connection(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Error format and exit codes that do not need a peer."""
+    missing_port = "COM98" if sys.platform == "win32" else str(tmp_path / "no_such_port")
+
+    # Usage errors: exit 2, stderr only, no full help dump.
+    for prog, exe in (("openlnk", openlnk), ("opensvr", opensvr)):
+        res = run_cli([str(exe), "--foo"])
+        expect_failure(f"{prog} unknown option", res, 2, prog, "unknown option '--foo'",
+                       hint=f"run '{prog} --help' for usage")
+        if len(res.stderr.splitlines()) != 2:
+            raise AssertionError(f"{prog}: usage error must not dump the help text:\n{res.stderr}")
+        res = run_cli([str(exe), "--port"])
+        expect_failure(f"{prog} option without value", res, 2, prog, "option '--port' needs a value",
+                       hint=f"run '{prog} --help' for usage")
+    res = run_cli([str(openlnk), "--port", missing_port, "get"])
+    expect_failure("openlnk get without path", res, 2, "openlnk", "get needs a remote path",
+                   hint="openlnk --help")
+    res = run_cli([str(openlnk), "--port", missing_port, "frobnicate"])
+    expect_failure("openlnk unknown command", res, 2, "openlnk", "unknown command 'frobnicate'",
+                   hint="openlnk --help")
+    res = run_cli([str(openlnk), "--port", missing_port, "--baud", "7", "ls"])
+    expect_failure("openlnk bad baud", res, 2, "openlnk", "unsupported baud rate 7", hint="use one of")
+    res = run_cli([str(opensvr), "--port", missing_port])
+    expect_failure("opensvr nothing to share", res, 2, "opensvr", "nothing to share",
+                   hint="opensvr --help")
+
+    # Port cannot be opened: exit 3 with a hint.
+    res = run_cli([str(openlnk), "--port", missing_port, "ls"])
+    expect_failure("openlnk missing port", res, 3, "openlnk", "no such serial port", hint="device name"
+                   if sys.platform != "win32" else "port name")
+    share = tmp_path / "share_exit_codes"
+    share.mkdir(exist_ok=True)
+    res = run_cli([str(opensvr), "--port", missing_port, "--dir", str(share)])
+    if res.returncode != 3 or "opensvr: error: no such serial port" not in res.stderr:
+        raise AssertionError(f"opensvr missing port: rc={res.returncode}\n{res.stderr}")
+
+    # Missing share folder / image: exit 4.
+    res = run_cli([str(opensvr), "--port", missing_port, "--dir", str(tmp_path / "no_such_dir")])
+    expect_failure("opensvr missing folder", res, 4, "opensvr", "folder not found")
+    res = run_cli([str(opensvr), "--port", missing_port, "--image", str(tmp_path / "no_such.img")])
+    expect_failure("opensvr missing image", res, 4, "opensvr", "image file not found")
+
+    # Help documents the exit codes; success is 0.
+    for prog, exe in (("openlnk", openlnk), ("opensvr", opensvr)):
+        res = run_cli([str(exe), "--help"])
+        if res.returncode != 0 or "Exit status:" not in res.stdout or res.stderr != "":
+            raise AssertionError(f"{prog} --help: rc={res.returncode}\n{res.stdout}\n{res.stderr}")
+        res = run_cli([str(exe), "--version"])
+        if res.returncode != 0 or res.stderr != "":
+            raise AssertionError(f"{prog} --version: rc={res.returncode}\n{res.stderr}")
+
+
+def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test F: one error format on stderr and fixed exit codes (0/1/2/3/4)."""
+    print("[Test F] Error format and exit codes...")
+    check_cli_errors_without_connection(opensvr, openlnk, tmp_path)
+
+    pipe_prefix = tmp_path / "exit_pipe"
+    share_dir = tmp_path / "exit_share"
+    create_share_fixture(share_dir)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+
+        # Success: 0, data on stdout, no error lines on stderr.
+        res = run_cli(lnk + ["ls"])
+        if res.returncode != 0 or "HELLO.TXT" not in res.stdout or "error:" in res.stderr:
+            raise AssertionError(f"ls: rc={res.returncode}\n{res.stdout}\n{res.stderr}")
+        res = run_cli(lnk + ["cat", "HELLO.TXT"])
+        if res.returncode != 0 or "Hello from OpenLNK" not in res.stdout or "error:" in res.stderr:
+            raise AssertionError(f"cat: rc={res.returncode}\n{res.stdout}\n{res.stderr}")
+
+        # Remote file / directory not found: 4, stderr only.
+        res = run_cli(lnk + ["get", "NOPE.TXT", "-o", str(tmp_path / "nope.out")])
+        expect_failure("get missing remote file", res, 4, "openlnk", "file not found: NOPE.TXT")
+        if (tmp_path / "nope.out").exists():
+            raise AssertionError("failed get left a partial output file behind")
+        res = run_cli(lnk + ["cat", "NOPE.TXT"])
+        expect_failure("cat missing remote file", res, 4, "openlnk", "file not found: NOPE.TXT")
+        res = run_cli(lnk + ["ls", "NODIR"])
+        expect_failure("ls missing directory", res, 4, "openlnk", "directory not found: NODIR")
+        res = run_cli(lnk + ["rm", "NOPE.TXT"])
+        expect_failure("rm missing file", res, 4, "openlnk", "not found: NOPE.TXT")
+
+        # Local file not found: 4.
+        res = run_cli(lnk + ["put", str(tmp_path / "missing_local.bin"), "X.BIN"])
+        expect_failure("put missing local file", res, 4, "openlnk", "local file not found")
+
+        # Missing parent folder: 4 with a single error line (no extra "invalid path" error).
+        for what, argv, text in (
+            ("put into missing folder", ["put", str(share_dir / "HELLO.TXT"), "NODIR/X.TXT"], "parent directory not found"),
+            ("mkdir in missing folder", ["mkdir", "NODIR/NEW"], "parent directory not found"),
+            ("rm in missing folder", ["rm", "NODIR/X.TXT"], "parent directory not found"),
+        ):
+            res = run_cli(lnk + argv)
+            expect_failure(what, res, 4, "openlnk", text)
+            if sum(1 for line in res.stderr.splitlines() if line.startswith("openlnk: error:")) != 1:
+                raise AssertionError(f"{what}: expected exactly one error line:\n{res.stderr}")
+
+        # General failure: 1 (creating something that already exists).
+        res = run_cli(lnk + ["mkdir", "SUBDIR"])
+        expect_failure("mkdir existing", res, 1, "openlnk", "already exists: SUBDIR")
+
+        # Usage errors are caught before connecting (fast, exit 2).
+        res = run_cli(lnk + ["get"])
+        expect_failure("get without path (connected setup)", res, 2, "openlnk", "get needs a remote path",
+                       hint="openlnk --help")
+
+        # Shell: a failing command reports the error but the shell goes on; exit 0.
+        res = run_cli(lnk + ["shell"], input_text="cat NOPE.TXT\nbogus\nls\nquit\n")
+        if res.returncode != 0:
+            raise AssertionError(f"shell exit code {res.returncode}\n{res.stdout}\n{res.stderr}")
+        if "HELLO.TXT" not in res.stdout:
+            raise AssertionError(f"shell did not continue after a failed command:\n{res.stdout}")
+        for needle in ("openlnk: error: file not found: NOPE.TXT", "openlnk: error: unknown command 'bogus'"):
+            if needle not in res.stderr:
+                raise AssertionError(f"shell stderr lacks '{needle}':\n{res.stderr}")
+    finally:
+        stop_server(svr)
+
+    # An idle shell whose server disappears must notice and exit with 3.
+    lost_pipe = tmp_path / "lost_pipe"
+    lost_share = tmp_path / "lost_share"
+    create_share_fixture(lost_share)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(lost_pipe), "--dir", str(lost_share)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    shell = None
+    try:
+        wait_for_fifos(lost_pipe, svr)
+        shell = subprocess.Popen(
+            [str(openlnk), "--peer-pipe", str(lost_pipe), "shell"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Wait until the shell is connected and idle at its prompt.
+        assert shell.stdout is not None
+        deadline = time.monotonic() + CMD_TIMEOUT_S
+        banner = ""
+        while "Type 'help'" not in banner:
+            if time.monotonic() > deadline or shell.poll() is not None:
+                raise AssertionError(f"shell did not start (rc={shell.poll()}): {banner}")
+            ready, _, _ = select.select([shell.stdout], [], [], 0.2)
+            if ready:
+                banner += os.read(shell.stdout.fileno(), 4096).decode(errors="replace")
+        svr.kill()
+        svr.wait(timeout=PROC_STOP_TIMEOUT_S)
+        # Keep stdin open: closing it would end the shell normally (EOF) before it notices.
+        try:
+            shell.wait(timeout=CMD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            shell.kill()
+            raise AssertionError("idle shell did not notice that the server went away")
+        assert shell.stderr is not None
+        err = shell.stderr.read()
+        if shell.returncode != 3 or "openlnk: error: connection lost" not in err:
+            raise AssertionError(f"idle shell after server loss: rc={shell.returncode}\n{err}")
+    finally:
+        if shell is not None and shell.poll() is None:
+            shell.kill()
+            shell.wait(timeout=PROC_STOP_TIMEOUT_S)
+        stop_server(svr)
+
+    # Nobody answers on the pipe: exit 3 with a hint about the other computer.
+    lonely = tmp_path / "lonely_pipe"
+    res = run_cli([str(openlnk), "--peer-pipe", str(lonely), "--retries", "2", "info"])
+    expect_failure("openlnk without server", res, 3, "openlnk", "no answer from the other computer",
+                   hint="null-modem cable")
+
+    print("[Test F] PASSED")
+
+
 def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -587,6 +809,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_posix_read_only(opensvr, openlnk, tmp_path)
         test_posix_fat_write(opensvr, openlnk, tmp_path)
         test_posix_rcopy(opensvr, tmp_path)
+        test_cli_errors_and_exit_codes(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:
@@ -601,6 +824,9 @@ def run_windows_tests(opensvr: Path, openlnk: Path) -> None:
     res_lnk = run_checked([str(openlnk), "--self-test"])
     if "openlnk self-test PASSED" not in res_lnk.stdout:
         raise AssertionError(f"Expected 'openlnk self-test PASSED', got:\n{res_lnk.stdout}")
+
+    with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
+        check_cli_errors_without_connection(opensvr, openlnk, Path(tmp_dir))
 
     print("[Windows] PASSED")
 

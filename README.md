@@ -225,6 +225,27 @@ openlnk D:\GAMES> get README.TXT readme.txt
 openlnk D:\GAMES> put savegame.dat
 ```
 
+### Errors and exit codes
+
+Both `openlnk` and `opensvr` report problems on the error output (stderr) in one format, optionally followed by a hint, and leave the normal output (stdout) clean:
+
+```text
+openlnk: error: no such serial port '/dev/ttyUSB9'
+openlnk: hint: check the device name (on Linux usually /dev/ttyUSB0 or /dev/ttyS0, on macOS /dev/cu.usbserial-*)
+```
+
+The exit status tells scripts what happened:
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | Failure (transfer or I/O error, error reported by the other side) |
+| `2` | Usage error (unknown option or command, missing or invalid argument) |
+| `3` | Cannot connect (port cannot be opened, no answer from the other computer, connection lost) |
+| `4` | Not found (remote or local file or folder does not exist) |
+
+In the interactive `shell`, a failing command prints its error and the shell carries on; the shell exits with `0` unless the connection was lost (`3`).
+
 ---
 
 ## The DOS programs
