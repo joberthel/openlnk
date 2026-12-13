@@ -218,6 +218,8 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `shell` | Interactive session; the connection stays open while you're idle |
 | `help [command]` | Show help for a command (same as `<command> --help`) |
 
+Long transfers (`get`, `put`, `dump`, and `opensvr --rcopy`) show a progress line on the terminal: a bar, percentage, size, speed and time left. It appears only when the messages go to a terminal and `-q` is not used, so scripts and pipes see no extra output. `cat` and `get -o -` show it only when their data is redirected, not when it goes to the same screen.
+
 | Option | Description |
 | :--- | :--- |
 | `--port <device>` | Serial port |
@@ -369,6 +371,7 @@ Wiring, setup and examples: [esp32/README.md](esp32/README.md).
 - **Compatibility and test evidence:** [COMPATIBILITY.md](COMPATIBILITY.md)
 - **DOS memory benchmark:** [docs/dos_ram_benchmark.md](docs/dos_ram_benchmark.md)
 - **Tests:** `ctest --test-dir cleanroom/build` or `make -C cleanroom test`. The Python harness lives in `tests/` and the 86Box/serial-sniffer tools in `tools/`.
+- **Progress display in tests:** set `OPENLNK_PROGRESS=always` to draw the progress line on stderr even when it is not a terminal (`-q` still turns it off). Not part of the normal user interface.
 
 ### Clean-room process
 

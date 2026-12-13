@@ -395,6 +395,7 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=dict(os.environ, OPENLNK_PROGRESS="always"),
     )
 
     def _mock_dos_peer() -> None:
@@ -570,6 +571,10 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
         raise AssertionError(
             f"opensvr --rcopy failed (rc={svr.returncode})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
         )
+
+    # (text mode turned the carriage returns into newlines; Test H checks the raw bytes)
+    if "RCOPYTST.TXT  [" not in stderr or "100%" not in stderr:
+        raise AssertionError(f"--rcopy must show a progress line ending at 100%:\n{stderr!r}")
 
     actual_rcopy = reconstructed_files.get("RCOPYTST.TXT")
     if actual_rcopy != rcopy_payload:
@@ -1106,6 +1111,127 @@ def test_cli_quiet_output(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     print("[Test G] PASSED")
 
 
+def progress_frames(stderr: bytes) -> list[str]:
+    """Progress lines (text between carriage returns that show a percentage)."""
+    return [f.decode("ascii", "replace").strip() for f in stderr.split(b"\r") if b"%" in f]
+
+
+def test_cli_progress(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test H: progress line on stderr (forced with OPENLNK_PROGRESS=always), data on stdout unchanged."""
+    print("[Test H] Progress display...")
+    pipe_prefix = tmp_path / "progress_pipe"
+    share_dir = tmp_path / "progress_share"
+    hello_bytes, nested_bytes = create_share_fixture(share_dir)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        env_off = {k: v for k, v in os.environ.items() if k != "OPENLNK_PROGRESS"}
+        env_on = dict(env_off, OPENLNK_PROGRESS="always")
+        out_file = tmp_path / "progress_get.out"
+
+        def run(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(args, capture_output=True, timeout=CMD_TIMEOUT_S, env=env)
+
+        # Without the variable (no terminal): no carriage returns, same one-line result as before.
+        res = run(lnk + ["get", "SUBDIR/NESTED.BIN", "-o", str(out_file)], env_off)
+        require(res.returncode == 0 and b"\r" not in res.stderr and res.stderr.count(b"\n") == 1
+                and res.stderr.startswith(b"Downloaded NESTED.BIN ("), "no progress without a terminal", res)
+        out_file.unlink()
+
+        # get to a file: progress frames end at 100%, the result line follows cleanly.
+        res = run(lnk + ["get", "SUBDIR/NESTED.BIN", "-o", str(out_file)], env_on)
+        frames = progress_frames(res.stderr)
+        require(res.returncode == 0 and out_file.read_bytes() == nested_bytes and res.stdout == b"",
+                "get with progress: file must be intact", res)
+        require(b"\r" in res.stderr and frames and frames[-1].startswith("NESTED.BIN  [")
+                and "100%" in frames[-1] and "12.0 KB / 12.0 KB" in frames[-1], "get: progress ends at 100%", res)
+        require(res.stderr.endswith(b"\rDownloaded NESTED.BIN (12.0 KB) to " + str(out_file).encode() + b"\n"),
+                "get: result line must follow the cleared progress line", res)
+        require(all(len(f) <= 79 for f in frames), "progress line fits 80 columns", res)
+        out_file.unlink()
+
+        # cat / get -o -: stdout byte-exact while progress goes to stderr.
+        for args in (["cat", "SUBDIR/NESTED.BIN"], ["get", "SUBDIR/NESTED.BIN", "-o", "-"]):
+            res = run(lnk + args, env_on)
+            frames = progress_frames(res.stderr)
+            require(res.returncode == 0 and res.stdout == nested_bytes, f"{args[0]}: stdout must stay byte-exact", res)
+            require(frames and "100%" in frames[-1], f"{args[0]}: progress on stderr ends at 100%", res)
+        res = run(lnk + ["cat", "HELLO.TXT"], env_off)
+        require(res.returncode == 0 and res.stdout == hello_bytes and b"\r" not in res.stderr,
+                "cat without the variable: no progress", res)
+
+        # put and dump.
+        src = share_dir / "SUBDIR" / "NESTED.BIN"
+        res = run(lnk + ["put", str(src), "UP.BIN"], env_on)
+        frames = progress_frames(res.stderr)
+        require(res.returncode == 0 and frames and frames[-1].startswith("UP.BIN  [") and "100%" in frames[-1]
+                and res.stderr.rstrip().split(b"\r")[-1].startswith(b"Uploaded "), "put: progress ends at 100%", res)
+        img = tmp_path / "progress_drive.img"
+        res = run(lnk + ["dump", "-o", str(img), "--count", "256"], env_on)
+        frames = progress_frames(res.stderr)
+        require(res.returncode == 0 and frames and "100%" in frames[-1] and res.stderr.rstrip().split(b"\r")[-1].startswith(b"Saved drive "),
+                "dump: progress ends at 100%", res)
+        img.unlink()
+
+        # Output file that is itself a terminal: no bar mixed into the data.
+        if sys.platform != "win32":
+            import pty
+            m2, s2 = pty.openpty()
+            try:
+                res = subprocess.run(lnk + ["get", "HELLO.TXT", "-o", os.ttyname(s2)],
+                                     capture_output=True, timeout=CMD_TIMEOUT_S, env=env_on)
+                require(b"%" not in res.stderr, "no progress when the output file is a terminal", res)
+            finally:
+                os.close(s2)
+                os.close(m2)
+
+        # -q wins over the variable; errors stay and are not mixed with a bar.
+        res = run(lnk + ["-q", "get", "SUBDIR/NESTED.BIN", "-o", str(out_file)], env_on)
+        require(res.returncode == 0 and res.stderr == b"", "-q suppresses progress even when forced", res)
+        out_file.unlink()
+        res = run(lnk + ["get", "NOPE.BIN", "-o", str(out_file)], env_on)
+        require(res.returncode == 4 and b"error: file not found: NOPE.BIN" in res.stderr and b"%" not in res.stderr,
+                "failed get shows the error without a bar", res)
+
+        # Piped shell: put/get show progress, cat stdout stays exact.
+        res = subprocess.run(
+            lnk + ["shell"], input=b"get SUBDIR/NESTED.BIN " + str(out_file).encode() + b"\ncat HELLO.TXT\nquit\n",
+            capture_output=True, timeout=CMD_TIMEOUT_S, env=env_on)
+        require(res.returncode == 0 and out_file.read_bytes() == nested_bytes and b"100%" in res.stderr
+                and res.stdout.rstrip(b"\n") == hello_bytes.rstrip(b"\n"), "shell: progress for get, stdout exact for cat", res)
+
+        # A real terminal on stderr draws without the variable (and honors -q).
+        if sys.platform != "win32":
+            import pty
+            for flag, expect in (([], True), (["-q"], False)):
+                master, slave = pty.openpty()
+                data = b""
+                try:
+                    proc = subprocess.Popen(lnk + flag + ["get", "SUBDIR/NESTED.BIN", "-o", str(out_file)],
+                                            stdout=subprocess.PIPE, stderr=slave, env=env_off)
+                    deadline = time.monotonic() + CMD_TIMEOUT_S
+                    while time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.05)[0]:
+                            data += os.read(master, 4096)
+                        elif proc.poll() is not None:
+                            break
+                    proc.wait(timeout=CMD_TIMEOUT_S)
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                if proc.returncode != 0 or (expect and (b"\r" not in data or b"100%" not in data)) \
+                        or (not expect and b"%" in data):
+                    raise AssertionError(f"terminal progress {flag}: rc={proc.returncode} stderr={data!r}")
+                out_file.unlink()
+    finally:
+        stop_server(svr)
+    print("[Test H] PASSED")
+
+
 def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1117,6 +1243,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_posix_rcopy(opensvr, tmp_path)
         test_cli_errors_and_exit_codes(opensvr, openlnk, tmp_path)
         test_cli_quiet_output(opensvr, openlnk, tmp_path)
+        test_cli_progress(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:

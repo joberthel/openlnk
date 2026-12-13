@@ -25,6 +25,7 @@
 #include "openlnk/storage.h"
 #include "openlnk/version.h"
 #include "cli_out.h"
+#include "cli_progress.h"
 #include "client_help.h"
 
 #include <ctype.h>
@@ -1674,7 +1675,8 @@ static bool fat_get_impl(
     const char *remote_path,
     fat_get_write_fn write_fn,
     void *ud,
-    uint32_t *out_size
+    uint32_t *out_size,
+    const char *progress_label /* NULL: no progress display; the caller ends it */
 ) {
     static uint8_t cluster_buf[OLNK_MAX_PAYLOAD_SIZE];
     remote_fat_vol_t vol;
@@ -1695,6 +1697,9 @@ static bool fat_get_impl(
 
     cur_cluster = ent.start_cluster;
     remaining = ent.file_size;
+    if ((progress_label != NULL) && (ent.file_size > 0UL)) {
+        cli_progress_begin(progress_label, (uint64_t)ent.file_size);
+    }
 
     while (remaining > 0UL) {
         uint32_t lba;
@@ -1736,6 +1741,7 @@ static bool fat_get_impl(
                 return false;
             }
             remaining -= to_write;
+            cli_progress_update((uint64_t)(ent.file_size - remaining));
             lba += (uint32_t)chunk;
             secs_left = (uint16_t)(secs_left - chunk);
         }
@@ -1780,6 +1786,7 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
     FILE *out_fp = stdout;
     bool close_out = false;
     uint32_t fsize = 0UL;
+    double secs;
     bool ok;
 
     remote_path = split_drive(remote_path, &unit);
@@ -1793,7 +1800,10 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
         close_out = true;
     }
 
-    ok = fat_get_impl(cli, unit, remote_path, fat_get_fp_writer, out_fp, &fsize);
+    /* Data going to a terminal on stdout must not be mixed with the progress line. */
+    ok = fat_get_impl(cli, unit, remote_path, fat_get_fp_writer, out_fp, &fsize,
+                      !cli_progress_file_is_tty(out_fp) ? remote_base_name(remote_path) : NULL);
+    secs = cli_progress_end(ok ? 1 : 0);
     if (close_out) {
         bool is_reg = true; /* Windows: plain remove as before */
 #if !defined(_WIN32)
@@ -1805,8 +1815,8 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
             (void)remove(out_path); /* never leave a partial download behind */
         }
         if (ok) {
-            char sz[32];
-            cli_format_size(sz, sizeof(sz), (unsigned long)fsize);
+            char sz[192];
+            cli_progress_format_result(sz, sizeof(sz), (uint64_t)fsize, secs);
             cli_info("Downloaded %s (%s) to %s", remote_base_name(remote_path), sz, out_path);
         }
     } else {
@@ -1827,7 +1837,7 @@ static bool fat_get_bytes(
     mw.dst = out_buf;
     mw.cap = out_cap;
     mw.pos = 0UL;
-    if (!fat_get_impl(cli, unit, remote_path, fat_get_mem_writer, &mw, out_size)) {
+    if (!fat_get_impl(cli, unit, remote_path, fat_get_mem_writer, &mw, out_size, NULL)) {
         return false;
     }
     return true;
@@ -1862,7 +1872,8 @@ static bool fat_put_impl(
     fat_put_read_fn read_fn,
     void *ud,
     uint32_t file_size,
-    const char *remote_path
+    const char *remote_path,
+    const char *progress_label /* NULL: no progress display; the caller ends it */
 ) {
     static uint8_t io_buf[OLNK_MAX_PAYLOAD_SIZE];
     remote_fat_vol_t vol;
@@ -1914,6 +1925,9 @@ static bool fat_put_impl(
         max_secs = 1U;
     }
 
+    if ((progress_label != NULL) && (file_size > 0UL)) {
+        cli_progress_begin(progress_label, (uint64_t)file_size);
+    }
     while (remaining > 0UL) {
         uint16_t cur_cluster = 0U;
         uint16_t hint = (prev_cluster >= 2U) ? (uint16_t)(prev_cluster + 1U) : 2U;
@@ -1962,6 +1976,7 @@ static bool fat_put_impl(
                 (void)remote_fat_free_chain(cli, &vol, first_cluster);
                 return false;
             }
+            cli_progress_update((uint64_t)(file_size - remaining));
             lba += (uint32_t)chunk;
             secs_left = (uint16_t)(secs_left - chunk);
         }
@@ -2005,7 +2020,7 @@ static bool fat_put_bytes(
     mr.src = data;
     mr.size = size;
     mr.pos = 0UL;
-    return fat_put_impl(cli, unit, fat_put_mem_reader, &mr, size, remote_path);
+    return fat_put_impl(cli, unit, fat_put_mem_reader, &mr, size, remote_path, NULL);
 }
 
 static int cmd_put(
@@ -2017,6 +2032,7 @@ static int cmd_put(
     FILE *fp;
     long sz;
     const char *target = split_drive(remote_path, &unit);
+    double secs;
     bool ok;
 
     if ((target == NULL) || (target[0] == '\0')) {
@@ -2051,11 +2067,12 @@ static int cmd_put(
     }
     rewind(fp);
 
-    ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target);
+    ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target, remote_base_name(target));
+    secs = cli_progress_end(ok ? 1 : 0);
     fclose(fp);
     if (ok) {
-        char szs[32];
-        cli_format_size(szs, sizeof(szs), (unsigned long)sz);
+        char szs[192];
+        cli_progress_format_result(szs, sizeof(szs), (uint64_t)sz, secs);
         cli_info("Uploaded %s (%s) to %c:\\%s", local_path, szs, (char)('A' + (char)unit), target);
     }
     return ok ? 0 : cli_fail();
@@ -2223,6 +2240,7 @@ static int cmd_dump(
     uint32_t done = 0UL;
     uint32_t total;
     uint16_t max_chunk;
+    double secs;
 
     if (!remote_fat_mount(cli, unit, &vol)) {
         return cli_fail();
@@ -2248,6 +2266,7 @@ static int cmd_dump(
         max_chunk = 1U;
     }
 
+    cli_progress_begin(remote_base_name(out_path), (uint64_t)total * (uint64_t)vol.bps);
     while ((done < total) && (!g_stop_requested)) {
         uint32_t rem = total - done;
         uint16_t chunk = (rem > (uint32_t)max_chunk) ? max_chunk : (uint16_t)rem;
@@ -2261,6 +2280,7 @@ static int cmd_dump(
             cli_error_code(CLI_EXIT_CONNECT, "lost contact with the server while reading LBA %lu",
                            (unsigned long)(start_lba + done));
             cli_hint("check the cable and that opensvr (or INTERSVR) is still running");
+            cli_progress_end(0);
             fclose(fp);
             return cli_fail();
         }
@@ -2268,22 +2288,26 @@ static int cmd_dump(
             cli_error("read failed at LBA %lu (%s, status 0x%04X)",
                     (unsigned long)(start_lba + done),
                     dos_err_name(ior.status), (unsigned int)ior.status);
+            cli_progress_end(0);
             fclose(fp);
             return cli_fail();
         }
         nbytes = (size_t)ior.sectors_transferred * (size_t)vol.bps;
         if (fwrite(io_buf, 1U, nbytes, fp) != nbytes) {
             cli_error("cannot write to '%s'", out_path);
+            cli_progress_end(0);
             fclose(fp);
             return cli_fail();
         }
         done += (uint32_t)ior.sectors_transferred;
+        cli_progress_update((uint64_t)done * (uint64_t)vol.bps);
     }
 
+    secs = cli_progress_end(done >= total);
     fclose(fp);
     {
-        char szd[32];
-        cli_format_size(szd, sizeof(szd), (unsigned long)(done * (uint32_t)vol.bps));
+        char szd[192];
+        cli_progress_format_result(szd, sizeof(szd), (uint64_t)done * (uint64_t)vol.bps, secs);
         cli_info("Saved drive %c: (%s, %lu sectors) to %s",
                  (char)('A' + (char)unit), szd, (unsigned long)done, out_path);
     }
@@ -2847,6 +2871,11 @@ static int run_self_test(void) {
         if (rc != 0) {
             return rc;
         }
+    }
+
+    if (cli_progress_self_test() != 0) {
+        fprintf(stderr, "openlnk self-test FAIL: progress formatting\n");
+        return 1;
     }
 
     printf(

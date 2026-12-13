@@ -5,6 +5,7 @@
 /* cleanroom/desktop/cli_out.c - see cli_out.h */
 
 #include "cli_out.h"
+#include "cli_progress.h"
 #include "openlnk/version.h"
 
 #include <stdarg.h>
@@ -100,6 +101,7 @@ static const char *label_color(const char *kind) {
 }
 
 static void cli_vprint(const char *kind, const char *fmt, va_list ap) {
+    cli_progress_clear_line();
     if (cli_use_color()) {
         fprintf(stderr, "%s: %s%s:\033[0m ", g_prog, label_color(kind), kind);
     } else {
@@ -111,6 +113,7 @@ static void cli_vprint(const char *kind, const char *fmt, va_list ap) {
 
 static void cli_vstatus(cli_verbosity_t min_level, const char *fmt, va_list ap) {
     if (g_verbosity >= min_level) {
+        cli_progress_clear_line();
         vfprintf(stderr, fmt, ap);
         fputc('\n', stderr);
     }
@@ -140,10 +143,8 @@ void cli_debug(const char *fmt, ...) {
 void cli_format_size(char *out, size_t cap, unsigned long bytes) {
     if (bytes < 1024UL) {
         (void)snprintf(out, cap, "%lu byte%s", bytes, (bytes == 1UL) ? "" : "s");
-    } else if (bytes < (1024UL * 1024UL)) {
-        (void)snprintf(out, cap, "%.1f KB", (double)bytes / 1024.0);
     } else {
-        (void)snprintf(out, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+        cli_progress_format_bytes(out, cap, (uint64_t)bytes); /* same format as the progress line */
     }
 }
 

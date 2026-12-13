@@ -39,6 +39,7 @@
 #include "openlnk/version.h"
 #include "vfat_dir.h"
 #include "cli_out.h"
+#include "cli_progress.h"
 #include "server_help.h"
 
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
@@ -948,6 +949,10 @@ static int run_self_test(void) {
     if (rc != 0) {
         return rc;
     }
+    if (cli_progress_self_test() != 0) {
+        fprintf(stderr, "self-test FAIL: progress formatting\n");
+        return 1;
+    }
 
     memset(&lb, 0, sizeof(lb));
     memset(disk_a, 0, sizeof(disk_a));
@@ -1244,6 +1249,8 @@ static int run_rcopy_over_transport(
     size_t fxb_len;
     olnk_status_t st;
     size_t k;
+    double total_secs = 0.0;
+    uint64_t total_bytes = 0U;
 
     if (fxb_com_path != NULL) {
         FILE *fxb_fp = fopen(fxb_com_path, "rb");
@@ -1353,6 +1360,17 @@ static int run_rcopy_over_transport(
         if (st == OLNK_OK) {
             st = olnk_rcopy_send_file_begin(&sender, &hdr);
         }
+        if ((st == OLNK_OK) && (fsize > 0UL)) {
+            /* One progress line per file; with several files the label says which one. */
+            char plabel[48];
+            if (file_count > 1U) {
+                (void)snprintf(plabel, sizeof(plabel), "%s (%lu/%lu)", dos_name,
+                               (unsigned long)(k + 1U), (unsigned long)file_count);
+            } else {
+                (void)snprintf(plabel, sizeof(plabel), "%s", dos_name);
+            }
+            cli_progress_begin(plabel, (uint64_t)fsize);
+        }
         while ((st == OLNK_OK) && (sent < fsize)) {
             size_t nread = fread(chunk_buf, 1U, (size_t)sender.chunk_size, fp);
             if (nread == 0U) {
@@ -1360,6 +1378,7 @@ static int run_rcopy_over_transport(
             }
             st = olnk_rcopy_send_file_chunk(&sender, &hdr, chunk_buf, (uint16_t)nread, sent);
             sent += (uint32_t)nread;
+            cli_progress_update((uint64_t)sent);
         }
         if (ferror(fp) || ((st == OLNK_OK) && (sent < fsize))) {
             st = OLNK_ERR_HAL_IO;
@@ -1368,6 +1387,8 @@ static int run_rcopy_over_transport(
         if (st == OLNK_OK) {
             st = olnk_rcopy_send_file_end(&sender, &hdr);
         }
+        total_secs += cli_progress_end((st == OLNK_OK) ? 1 : 0);
+        total_bytes += (uint64_t)sent;
         if (st != OLNK_OK) {
             cli_error("transfer of '%s' failed (status %d)",
                       file_paths[k], (int)st);
@@ -1390,7 +1411,13 @@ static int run_rcopy_over_transport(
         return cli_fail();
     }
 
-    cli_info("Copied %lu file(s) to the DOS PC.", (unsigned long)file_count);
+    if (total_secs >= 1.0) {
+        char what[192];
+        cli_progress_format_result(what, sizeof(what), total_bytes, total_secs);
+        cli_info("Copied %lu file(s) (%s) to the DOS PC.", (unsigned long)file_count, what);
+    } else {
+        cli_info("Copied %lu file(s) to the DOS PC.", (unsigned long)file_count);
+    }
     if (verbose) {
         cli_verbose("Transfer mode: %s",
                     sender.echo_pacing ? "byte-by-byte confirmed (fast mode failed on this PC)" : "fast");
