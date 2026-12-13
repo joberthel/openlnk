@@ -159,7 +159,9 @@ opensvr.exe --port COM3 --dir C:\dos_share
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--idle-timeout <ms>` | Drop back to 9600 bps after this much idle time (default `60000`, `0` = never) |
 | `--rcopy <files...>` | Copy files onto a bare DOS PC (see below) |
-| `-v`, `--verbose` | Log connection details |
+| `-q`, `--quiet` | Print only errors and warnings |
+| `-v`, `--verbose` | Show more detail (`-vv`: protocol events) |
+| `--color <when>` | `auto` (default), `always` or `never` |
 | `--self-test` | Run the built-in self-test |
 
 Advanced options (`--pipe`, `--burst`, `--pace-us`) are described in `opensvr --help`.
@@ -213,6 +215,9 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `--unit <L>` | Remote drive letter (`C`) or unit number (`0`–`25`); default: the first drive that's ready |
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--force-echo` | Slower but safer transfers for very old PCs (XT/8250) |
+| `-q`, `--quiet` | Print only errors, warnings and the requested data |
+| `-v`, `--verbose` | Also show connection details |
+| `--color <when>` | `auto` (default), `always` or `never` |
 
 Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT -o readme.txt` (`/` and `\` both work). A drive in the path overrides `--unit`. More options: `openlnk --help`.
 
@@ -224,6 +229,14 @@ openlnk D:\> cd GAMES
 openlnk D:\GAMES> get README.TXT readme.txt
 openlnk D:\GAMES> put savegame.dat
 ```
+
+### Quiet and verbose output
+
+Both tools write only the data you asked for to stdout (file contents for `cat` and `get -o -`, listings for `ls`, the output of `info`), so it can be piped or redirected safely. Everything else, such as the short result line after a transfer (`Downloaded HELLO.TXT (1.2 KB) to hello.txt`), goes to stderr.
+
+- `-q` / `--quiet`: no result or progress lines; errors and warnings are still shown.
+- `-v` / `--verbose`: also show connection details. `-vv` adds protocol events (`opensvr`).
+- Color: the `error:`, `warning:` and `hint:` labels are colored only when stderr is a terminal. Set the `NO_COLOR` environment variable, or use `--color never`, to turn it off; `--color always` forces it.
 
 ### Errors and exit codes
 

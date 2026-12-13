@@ -1763,6 +1763,18 @@ static bool fat_get_impl(
     return true;
 }
 
+/* Last path component of a remote (DOS or POSIX style) path, for messages. */
+static const char *remote_base_name(const char *path) {
+    const char *base = path;
+    const char *p;
+    for (p = path; *p != '\0'; ++p) {
+        if ((*p == '\\') || (*p == '/')) {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
 static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, const char *out_path) {
     FILE *out_fp = stdout;
     bool close_out = false;
@@ -1792,8 +1804,9 @@ static int cmd_get(olnk_client_t *cli, uint8_t unit, const char *remote_path, co
             (void)remove(out_path); /* never leave a partial download behind */
         }
         if (ok) {
-            fprintf(stderr, "[openlnk] Downloaded %c:\\%s -> %s (%lu bytes)\n",
-                    (char)('A' + (char)unit), remote_path, out_path, (unsigned long)fsize);
+            char sz[32];
+            cli_format_size(sz, sizeof(sz), (unsigned long)fsize);
+            cli_info("Downloaded %s (%s) to %s", remote_base_name(remote_path), sz, out_path);
         }
     } else {
         fflush(out_fp);
@@ -2040,8 +2053,9 @@ static int cmd_put(
     ok = fat_put_impl(cli, unit, fat_put_fp_reader, fp, (uint32_t)sz, target);
     fclose(fp);
     if (ok) {
-        fprintf(stderr, "[openlnk] Uploaded %s -> %c:\\%s (%ld bytes)\n",
-                local_path, (char)('A' + (char)unit), target, sz);
+        char szs[32];
+        cli_format_size(szs, sizeof(szs), (unsigned long)sz);
+        cli_info("Uploaded %s (%s) to %c:\\%s", local_path, szs, (char)('A' + (char)unit), target);
     }
     return ok ? 0 : cli_fail();
 }
@@ -2131,8 +2145,7 @@ static int cmd_mkdir(olnk_client_t *cli, uint8_t unit, const char *remote_path) 
         return cli_fail();
     }
 
-    fprintf(stderr, "[openlnk] Created directory %c:\\%s\n",
-            (char)('A' + (char)unit), remote_path);
+    cli_info("Created directory %c:\\%s", (char)('A' + (char)unit), remote_path);
     return 0;
 }
 
@@ -2192,8 +2205,7 @@ static int cmd_rm(olnk_client_t *cli, uint8_t unit, const char *remote_path) {
         }
     }
 
-    fprintf(stderr, "[openlnk] Removed %c:\\%s\n",
-            (char)('A' + (char)unit), remote_path);
+    cli_info("Removed %c:\\%s", (char)('A' + (char)unit), remote_path);
     return 0;
 }
 
@@ -2268,9 +2280,12 @@ static int cmd_dump(
     }
 
     fclose(fp);
-    fprintf(stderr, "[openlnk] Dumped %lu sectors (%lu bytes) from %c: LBA %lu -> %s\n",
-            (unsigned long)done, (unsigned long)(done * (uint32_t)vol.bps),
-            (char)('A' + (char)unit), (unsigned long)start_lba, out_path);
+    {
+        char szd[32];
+        cli_format_size(szd, sizeof(szd), (unsigned long)(done * (uint32_t)vol.bps));
+        cli_info("Saved drive %c: (%s, %lu sectors) to %s",
+                 (char)('A' + (char)unit), szd, (unsigned long)done, out_path);
+    }
     return 0;
 }
 
@@ -2316,7 +2331,7 @@ static int cmd_write_sector(
         cli_error_code(CLI_EXIT_CONNECT, "lost contact with the server during WRITE_SECTORS");
         return cli_fail();
     }
-    printf("WRITE_%s unit=%u (%c:) lba=%lu sectors=%u -> status=0x%04X (%s), transferred=%u\n",
+    cli_info("WRITE_%s unit=%u (%c:) lba=%lu sectors=%u -> status=0x%04X (%s), transferred=%u",
            verify ? "VERIFY" : "SECTORS",
            (unsigned int)unit, (char)('A' + (char)unit),
            (unsigned long)start_lba, (unsigned int)sec_cnt,
@@ -2955,16 +2970,17 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
 
     memset(&sh, 0, sizeof(sh));
     sh.unit = default_unit;
-    printf("OpenLNK interactive shell (drive %c:, %lu bps). Type 'help' or 'quit'.\n",
-           (char)('A' + (char)sh.unit),
-           (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx));
+    cli_info("OpenLNK interactive shell (drive %c:, %lu bps). Type 'help' or 'quit'.",
+             (char)('A' + (char)sh.unit),
+             (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx));
 
     while (!g_stop_requested) {
         if (crc == (int)CLI_EXIT_CONNECT) {
             return crc; /* the connection is gone: nothing more to do */
         }
-        printf("openlnk %c:\\%s> ", (char)('A' + (char)sh.unit), sh.cwd[sh.unit]);
-        fflush(stdout);
+        /* The prompt is not data: keep stdout clean for `openlnk shell > out`. */
+        fprintf(stderr, "openlnk %c:\\%s> ", (char)('A' + (char)sh.unit), sh.cwd[sh.unit]);
+        fflush(stderr);
 
         /* Poll stdin while keeping the MS-DOS server link alive with keepalives */
 #if defined(_WIN32)
@@ -3150,6 +3166,7 @@ static void print_usage(void) {
     printf("  --force-echo         Force byte-by-byte Echo pacing on TX (for XT/8250 without /V)\n");
     printf("  --burst              Allow Burst (no-echo) RX from server (default: Echo-Paced RX)\n");
     printf("  --pace-us <us>       Per-byte TX delay in microseconds for pipe modes\n");
+    printf("%s", CLI_COMMON_OPTIONS_HELP);
     printf("Commands:\n");
     printf("  info                                     Connect & display remote drives, BPB, Media ID\n");
     printf("  ls [subdir]                              List remote FAT12/FAT16 directory\n");
@@ -3241,6 +3258,15 @@ int main(int argc, char **argv) {
         if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
             print_usage();
             return 0;
+        }
+        {
+            int common = cli_parse_common_option(argc, argv, &i);
+            if (common == 1) {
+                continue;
+            }
+            if (common != 0) {
+                return common;
+            }
         }
         if ((strcmp(argv[i], "--port") == 0) && ((i + 1) < argc)) {
             port_path = argv[++i];
@@ -3349,9 +3375,10 @@ int main(int argc, char **argv) {
         signal(SIGINT, handle_signal);
         signal(SIGTERM, handle_signal);
 
-        fprintf(stderr, "[openlnk] Connecting (max_baud=%lu, retries=%u)...\n",
-                (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
-                (unsigned int)sync_retries);
+        cli_verbose("Connecting on %s at up to %lu baud...",
+                    (port_path != NULL) ? port_path : pipe_prefix,
+                    (unsigned long)olnk_baud_index_to_bps(max_baud_idx));
+        cli_debug("Sync retries: %u", (unsigned int)sync_retries);
 
         if (olnk_client_connect(&cli, sync_retries) != OLNK_OK) {
             cli_error_code(CLI_EXIT_CONNECT, "no answer from the other computer");

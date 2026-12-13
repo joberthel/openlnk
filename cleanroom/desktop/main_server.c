@@ -17,7 +17,7 @@
  *   --read-only            Expose all drives read-only (returns 0x8100 on writes)
  *   --burst                Allow Burst (no-echo) RX mode (default: Echo-Paced RX)
  *   --pace-us <us>         Optional TX pacing delay per byte in --pipe mode
- *   --verbose / -v         Log link and RPC events to stderr
+ *   -q / --quiet, -v / --verbose (-vv), --color=<when>   Message verbosity and color
  */
 
 #if !defined(_WIN32)
@@ -120,7 +120,7 @@ static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, cons
         port->fp = stdout;
         port->is_stdout = true;
         port->present = true;
-        fprintf(stderr, "[opensvr] Attached LPT%u -> stdout\n", (unsigned int)(lpt_index + 1U));
+        cli_info("Printer LPT%u prints to standard output", (unsigned int)(lpt_index + 1U));
         return true;
     }
     port->fp = fopen(path, "ab");
@@ -132,8 +132,7 @@ static bool file_printer_attach(file_printer_set_t *set, uint8_t lpt_index, cons
     }
     port->is_stdout = false;
     port->present = true;
-    fprintf(stderr, "[opensvr] Attached LPT%u -> %s (append)\n",
-            (unsigned int)(lpt_index + 1U), path);
+    cli_info("Printer LPT%u appends to %s", (unsigned int)(lpt_index + 1U), path);
     return true;
 }
 
@@ -443,21 +442,13 @@ static bool file_drive_attach(
 
     olnk_fat_format_size_string(slot->info.total_sectors, slot->info.bpb.bytes_per_sector, size_str);
     olnk_label_trim_copy(trim_lbl, sizeof(trim_lbl), slot->info.volume_label, 11U);
-    fprintf(
-        stderr,
-        "[opensvr] Unit %u (%c:): %s%s | part_lba=%lu sectors=%lu %s | fs=%.8s label='%s' ser=%08lX%s\n",
-        (unsigned int)unit,
-        (char)('A' + (char)unit),
-        path,
-        is_vhd ? " [VHD]" : " [RAW]",
-        (unsigned long)slot->partition_lba,
-        (unsigned long)slot->volume_sectors,
-        size_str,
-        slot->info.filesystem_type,
-        trim_lbl,
-        (unsigned long)slot->info.volume_serial,
-        slot->write_protected ? " [READ-ONLY]" : ""
-    );
+    cli_info("Sharing %s as drive %c: %s%s", path, (char)('A' + (char)unit), size_str,
+             slot->write_protected ? " (read-only)" : "");
+    cli_verbose("  %s image, unit %u, partition starts at sector %lu, %lu sectors, "
+                "file system %.8s, label '%s', serial %08lX",
+                is_vhd ? "VHD" : "Raw", (unsigned int)unit,
+                (unsigned long)slot->partition_lba, (unsigned long)slot->volume_sectors,
+                slot->info.filesystem_type, trim_lbl, (unsigned long)slot->info.volume_serial);
     return true;
 }
 
@@ -513,18 +504,11 @@ static bool file_drive_attach_dir(
 
     olnk_fat_format_size_string(info.total_sectors, info.bpb.bytes_per_sector, size_str);
     olnk_label_trim_copy(trim_lbl, sizeof(trim_lbl), info.volume_label, 11U);
-    fprintf(
-        stderr,
-        "[opensvr] Unit %u (%c:): %s [VFAT-DIR] | sectors=%lu %s | fs=FAT16 label='%s' ser=%08lX%s\n",
-        (unsigned int)unit,
-        (char)('A' + (char)unit),
-        dir_path,
-        (unsigned long)info.total_sectors,
-        size_str,
-        trim_lbl,
-        (unsigned long)info.volume_serial,
-        read_only ? " [READ-ONLY]" : " [READ-WRITE]"
-    );
+    cli_info("Sharing folder %s as drive %c: %s%s", dir_path, (char)('A' + (char)unit), size_str,
+             read_only ? " (read-only)" : "");
+    cli_verbose("  folder share, unit %u, %lu sectors, file system FAT16, label '%s', serial %08lX",
+                (unsigned int)unit, (unsigned long)info.total_sectors, trim_lbl,
+                (unsigned long)info.volume_serial);
     return true;
 }
 
@@ -1180,8 +1164,8 @@ static uint64_t monotonic_ms(void) {
 
 static void on_verbose_event(const char *name, uint32_t a1, uint32_t a2, void *ud) {
     (void)ud;
-    fprintf(stderr, "[opensvr] event=%s arg1=%lu (0x%lX) arg2=%lu\n",
-            name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
+    cli_debug("event %s: %lu (0x%lX), %lu",
+              name, (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
 }
 
 static void rcopy_extract_dos_name(const char *path, char *out_name, size_t out_cap) {
@@ -1295,8 +1279,8 @@ static int run_rcopy_over_transport(
     }
 
     if (verbose) {
-        fprintf(stderr, "[opensvr] /RCOPY Phase 1: bootstrapping %s (%lu bytes) at 2400 bps...\n",
-                fxb_com_path, (unsigned long)fxb_len);
+        cli_verbose("Step 1: sending the receiver program %s (%lu bytes) at 2400 baud...",
+                    fxb_com_path, (unsigned long)fxb_len);
     }
     st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
     if (st != OLNK_OK) {
@@ -1314,7 +1298,7 @@ static int run_rcopy_over_transport(
     }
 
     if (verbose) {
-        fprintf(stderr, "[opensvr] /RCOPY Phase 2: switching to 38400 bps and pinging FXB.COM...\n");
+        cli_verbose("Step 2: switching to 38400 baud and contacting the receiver...");
     }
     st = olnk_rcopy_phase2_begin(&sender);
     if (st != OLNK_OK) {
@@ -1361,8 +1345,7 @@ static int run_rcopy_over_transport(
         rcopy_file_dos_timestamp(file_paths[k], &dtime, &ddate);
 
         if (verbose) {
-            fprintf(stderr, "[opensvr] /RCOPY sending %s (%lu bytes)...\n",
-                    dos_name, (unsigned long)fsize);
+            cli_verbose("Sending %s (%lu bytes)...", dos_name, (unsigned long)fsize);
         }
         st = olnk_fxb_init_header(&hdr, (uint8_t)OLNK_FXB_OP_OPEN_FILE,
                                   dos_name, 0x20U, dtime, ddate, fsize, 0U);
@@ -1398,7 +1381,7 @@ static int run_rcopy_over_transport(
     }
 
     if (verbose) {
-        fprintf(stderr, "[opensvr] /RCOPY Phase 3: restoring target console at 2400 bps...\n");
+        cli_verbose("Step 3: giving the console back to the DOS PC...");
     }
     st = olnk_rcopy_phase3_restore(&sender);
     if (st != OLNK_OK) {
@@ -1406,11 +1389,10 @@ static int run_rcopy_over_transport(
         return cli_fail();
     }
 
-    fprintf(stderr, "[opensvr] /RCOPY complete: %lu file(s) transferred.\n",
-            (unsigned long)file_count);
+    cli_info("Copied %lu file(s) to the DOS PC.", (unsigned long)file_count);
     if (verbose) {
-        fprintf(stderr, "[opensvr] /RCOPY frame pacing: %s\n",
-                sender.echo_pacing ? "echo (burst frames failed on this PC)" : "burst");
+        cli_verbose("Transfer mode: %s",
+                    sender.echo_pacing ? "byte-by-byte confirmed (fast mode failed on this PC)" : "fast");
     }
     return 0;
 }
@@ -1592,7 +1574,8 @@ static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
     hal->last_tx_timeout_ms = 1000UL;
     hal->timeouts_valid = false;
     (void)win32_update_timeouts(hal, 20UL, 1000UL);
-    fprintf(stderr, "[opensvr] Listening on serial port: %s (initial 9600 8N1)\n", norm);
+    cli_info("Listening on %s", norm);
+    cli_verbose("  serial port starts at 9600 baud, 8N1");
     return true;
 }
 
@@ -1610,7 +1593,6 @@ static int run_win32_server(
     bool echo_mode,
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
-    bool verbose,
     file_drive_set_t *drives,
     file_printer_set_t *printers
 ) {
@@ -1650,20 +1632,18 @@ static int run_win32_server(
     srv.link.max_baud_idx = max_baud_idx;
     srv.link.local_requires_echo = echo_mode;
     srv.idle_disconnect_ms = idle_timeout_ms;
-    if (verbose) {
+    if (cli_verbosity() >= CLI_DEBUG) {
         olnk_server_set_event_callback(&srv, on_verbose_event, NULL);
     }
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    fprintf(
-        stderr,
-        "[opensvr] Ready: max_baud=%lu bps, pacing=%s, drives=%u (Ctrl-C to stop)\n",
-        (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
-        echo_mode ? "echo" : "burst",
-        (unsigned int)drives->drive_count
-    );
+    cli_info("Ready (%u drive%s). Press Ctrl-C to stop.", (unsigned int)drives->drive_count,
+             (drives->drive_count == 1U) ? "" : "s");
+    cli_verbose("  up to %lu baud, %s frame mode",
+                (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
+                echo_mode ? "byte-by-byte confirmed" : "fast");
 
     last_ms = monotonic_ms();
     while (!g_stop_requested) {
@@ -1686,17 +1666,16 @@ static int run_win32_server(
         }
     }
 
-    fprintf(
-        stderr,
-        "[opensvr] Stopped. rpcs=%lu rd_sec=%lu wr_sec=%lu ka=%lu baud_sw=%lu rx_ok=%lu rx_err=%lu\n",
-        (unsigned long)srv.rpc_count,
-        (unsigned long)srv.sectors_read_total,
-        (unsigned long)srv.sectors_written_total,
-        (unsigned long)srv.link.keepalives_ok,
-        (unsigned long)srv.link.baud_switches,
-        (unsigned long)srv.link.frames_rx_ok,
-        (unsigned long)srv.link.frames_rx_err
-    );
+    cli_info("Stopped.");
+    cli_verbose("  requests=%lu sectors read=%lu written=%lu keepalives=%lu speed changes=%lu "
+                "frames ok=%lu bad=%lu",
+                (unsigned long)srv.rpc_count,
+                (unsigned long)srv.sectors_read_total,
+                (unsigned long)srv.sectors_written_total,
+                (unsigned long)srv.link.keepalives_ok,
+                (unsigned long)srv.link.baud_switches,
+                (unsigned long)srv.link.frames_rx_ok,
+                (unsigned long)srv.link.frames_rx_err);
     win32_close_hal(&hal);
     return exit_code;
 }
@@ -1956,7 +1935,7 @@ static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
         /* discard */
     }
 
-    fprintf(stderr, "[opensvr] Listening on 86Box Named Pipe: %s (.in/.out)\n", prefix);
+    cli_info("Listening on pipe %s (.in/.out)", prefix);
     return true;
 }
 
@@ -1976,7 +1955,8 @@ static bool posix_open_serial(const char *port_path, posix_hal_t *hal) {
     hal->tx_fd = fd;
     hal->is_serial = true;
     hal->baud = 9600UL;
-    fprintf(stderr, "[opensvr] Listening on serial port: %s (initial 9600 8N1)\n", port_path);
+    cli_info("Listening on %s", port_path);
+    cli_verbose("  serial port starts at 9600 baud, 8N1");
     return true;
 }
 
@@ -1998,7 +1978,6 @@ static int run_posix_server(
     bool echo_mode,
     uint32_t pace_us,
     uint32_t idle_timeout_ms,
-    bool verbose,
     file_drive_set_t *drives,
     file_printer_set_t *printers
 ) {
@@ -2042,20 +2021,18 @@ static int run_posix_server(
     srv.link.local_requires_echo = echo_mode;
     /* Auto-recover back to 9600 bps after idle_timeout_ms of silence (0 = disabled) */
     srv.idle_disconnect_ms = idle_timeout_ms;
-    if (verbose) {
+    if (cli_verbosity() >= CLI_DEBUG) {
         olnk_server_set_event_callback(&srv, on_verbose_event, NULL);
     }
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    fprintf(
-        stderr,
-        "[opensvr] Ready: max_baud=%lu bps, pacing=%s, drives=%u (Ctrl-C to stop)\n",
-        (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
-        echo_mode ? "echo" : "burst",
-        (unsigned int)drives->drive_count
-    );
+    cli_info("Ready (%u drive%s). Press Ctrl-C to stop.", (unsigned int)drives->drive_count,
+             (drives->drive_count == 1U) ? "" : "s");
+    cli_verbose("  up to %lu baud, %s frame mode",
+                (unsigned long)olnk_baud_index_to_bps(max_baud_idx),
+                echo_mode ? "byte-by-byte confirmed" : "fast");
 
     last_ms = monotonic_ms();
     while (!g_stop_requested) {
@@ -2079,17 +2056,16 @@ static int run_posix_server(
         }
     }
 
-    fprintf(
-        stderr,
-        "[opensvr] Stopped. rpcs=%lu rd_sec=%lu wr_sec=%lu ka=%lu baud_sw=%lu rx_ok=%lu rx_err=%lu\n",
-        (unsigned long)srv.rpc_count,
-        (unsigned long)srv.sectors_read_total,
-        (unsigned long)srv.sectors_written_total,
-        (unsigned long)srv.link.keepalives_ok,
-        (unsigned long)srv.link.baud_switches,
-        (unsigned long)srv.link.frames_rx_ok,
-        (unsigned long)srv.link.frames_rx_err
-    );
+    cli_info("Stopped.");
+    cli_verbose("  requests=%lu sectors read=%lu written=%lu keepalives=%lu speed changes=%lu "
+                "frames ok=%lu bad=%lu",
+                (unsigned long)srv.rpc_count,
+                (unsigned long)srv.sectors_read_total,
+                (unsigned long)srv.sectors_written_total,
+                (unsigned long)srv.link.keepalives_ok,
+                (unsigned long)srv.link.baud_switches,
+                (unsigned long)srv.link.frames_rx_ok,
+                (unsigned long)srv.link.frames_rx_err);
     posix_close_hal(&hal);
     return exit_code;
 }
@@ -2214,7 +2190,7 @@ static void print_usage(void) {
     printf("  --burst              Allow Burst (no-echo) frame reception (default: Echo-Paced)\n");
     printf("  --pace-us <us>       Per-byte TX delay in microseconds for --pipe mode (default: 0)\n");
     printf("  --idle-timeout <ms>  Idle high-baud drop to 9600 bps in ms (default: 60000, 0=off)\n");
-    printf("  --verbose, -v        Log sync, baud negotiation, and RPC events to stderr\n");
+    printf("%s", CLI_COMMON_OPTIONS_HELP);
     printf("\n%s", CLI_EXIT_STATUS_HELP);
 }
 
@@ -2261,6 +2237,15 @@ int main(int argc, char **argv) {
         if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
             print_usage();
             return 0;
+        }
+        {
+            int common = cli_parse_common_option(argc, argv, &i);
+            if (common == 1) {
+                continue;
+            }
+            if (common != 0) {
+                return common;
+            }
         }
         if ((strcmp(argv[i], "--port") == 0) && ((i + 1) < argc)) {
             port_path = argv[++i];
@@ -2328,8 +2313,6 @@ int main(int argc, char **argv) {
             pace_us = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if ((strcmp(argv[i], "--idle-timeout") == 0) && ((i + 1) < argc)) {
             idle_timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
-            verbose = true;
         } else if ((strcmp(argv[i], "--rcopy") == 0) && ((i + 1) < argc)) {
             rcopy_mode = true;
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
@@ -2362,6 +2345,8 @@ int main(int argc, char **argv) {
             return cli_usage_error("unknown option '%s'", argv[i]);
         }
     }
+
+    verbose = (cli_verbosity() >= CLI_VERBOSE);
 
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
         if (argc > 1) {
@@ -2428,7 +2413,6 @@ int main(int argc, char **argv) {
             echo_mode,
             pace_us,
             idle_timeout_ms,
-            verbose,
             &drives,
             &printers
         );
@@ -2445,7 +2429,6 @@ int main(int argc, char **argv) {
             echo_mode,
             pace_us,
             idle_timeout_ms,
-            verbose,
             &drives,
             &printers
         );

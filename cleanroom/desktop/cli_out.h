@@ -10,6 +10,8 @@
 #ifndef OPENLNK_DESKTOP_CLI_OUT_H
 #define OPENLNK_DESKTOP_CLI_OUT_H
 
+#include <stddef.h>
+
 #if defined(__GNUC__) || defined(__clang__)
 #define CLI_PRINTF_LIKE(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
 #else
@@ -36,6 +38,50 @@ typedef enum {
 
 /* Sets the program name used as message prefix (call once, first thing in main). */
 void cli_set_program(const char *name);
+
+/* ---- Verbosity -------------------------------------------------------------
+ * quiet:   only errors, warnings and the data the user asked for
+ * normal:  plus a short result line after a successful operation
+ * verbose: plus connection details (-v)
+ * debug:   plus protocol-level events (-vv)
+ * All status text goes to stderr; stdout is reserved for requested data. */
+typedef enum {
+    CLI_QUIET = -1,
+    CLI_NORMAL = 0,
+    CLI_VERBOSE = 1,
+    CLI_DEBUG = 2
+} cli_verbosity_t;
+
+void cli_set_verbosity(cli_verbosity_t level);
+cli_verbosity_t cli_verbosity(void);
+
+/* Status message on stderr, no prefix, newline appended. Shown at normal and above. */
+void cli_info(const char *fmt, ...) CLI_PRINTF_LIKE(1, 2);
+/* Same, shown with -v and above only. */
+void cli_verbose(const char *fmt, ...) CLI_PRINTF_LIKE(1, 2);
+/* Same, shown with -vv only. */
+void cli_debug(const char *fmt, ...) CLI_PRINTF_LIKE(1, 2);
+
+/* Color mode for the "error:", "warning:" and "hint:" labels. */
+typedef enum { CLI_COLOR_AUTO = 0, CLI_COLOR_ALWAYS, CLI_COLOR_NEVER } cli_color_mode_t;
+void cli_set_color_mode(cli_color_mode_t mode);
+
+/* Handles the options shared by both tools at argv[*i]:
+ *   -q/--quiet, -v/--verbose (repeat or -vv for debug), --color=auto|always|never
+ *   (also "--color <mode>").
+ * Returns 1 if consumed (advancing *i past any value), 0 if not a shared
+ * option, or CLI_EXIT_USAGE (2) after reporting a bad --color value. */
+int cli_parse_common_option(int argc, char **argv, int *i);
+
+/* Text of the shared options for each tool's --help output. */
+#define CLI_COMMON_OPTIONS_HELP \
+    "  -q, --quiet          Print only errors and warnings (and requested data)\n" \
+    "  -v, --verbose        Show connection details (-vv: even more detail)\n" \
+    "  --color <when>       Color messages: auto (default), always or never\n" \
+    "                       (auto: only on a terminal, and not if NO_COLOR is set)\n"
+
+/* Formats a byte count for people: "512 bytes", "1.2 KB", "3.4 MB". */
+void cli_format_size(char *out, size_t cap, unsigned long bytes);
 
 /* Print "<prog>: error: ..." to stderr and remember `code` for cli_fail(). */
 void cli_error_code(cli_exit_t code, const char *fmt, ...) CLI_PRINTF_LIKE(2, 3);

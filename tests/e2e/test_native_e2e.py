@@ -9,6 +9,7 @@ Uses Python 3 standard library only.
   * Test D: FAT write (--dir RW: mkdir -> put -> ls -> get -> rm) E2E
   * Test E: --rcopy bootstrap + Burst-mode FXB transfer against mock DOS peer E2E
   * Test F: error format on stderr and exit codes over a working pipe connection
+  * Test G: -q/-v, stdout carries data only, color only when requested
 - Windows (win32):
   * --version and --self-test verification for opensvr.exe and openlnk.exe
   * Error format and exit codes that need no connection (usage errors, missing port)
@@ -659,6 +660,18 @@ def check_cli_errors_without_connection(opensvr: Path, openlnk: Path, tmp_path: 
     res = run_cli([str(opensvr), "--port", missing_port, "--image", str(tmp_path / "no_such.img")])
     expect_failure("opensvr missing image", res, 4, "opensvr", "image file not found")
 
+    # Shared output options (quiet/color): errors stay visible, bad values are usage errors.
+    for prog, exe in (("openlnk", openlnk), ("opensvr", opensvr)):
+        res = run_cli([str(exe), "-q", "--foo"])
+        expect_failure(f"{prog} -q usage error", res, 2, prog, "unknown option '--foo'", hint="--help")
+        res = run_cli([str(exe), "--color=sometimes", "--help"])
+        expect_failure(f"{prog} bad --color", res, 2, prog, "invalid value 'sometimes' for --color",
+                       hint="--help")
+        res = run_cli([str(exe), "--help"])
+        for word in ("--quiet", "--verbose", "NO_COLOR"):
+            if word not in res.stdout:
+                raise AssertionError(f"{prog} --help must mention {word}:\n{res.stdout}")
+
     # Help documents the exit codes; success is 0.
     for prog, exe in (("openlnk", openlnk), ("opensvr", opensvr)):
         res = run_cli([str(exe), "--help"])
@@ -764,15 +777,15 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
             text=True,
         )
         # Wait until the shell is connected and idle at its prompt.
-        assert shell.stdout is not None
+        assert shell.stderr is not None
         deadline = time.monotonic() + CMD_TIMEOUT_S
         banner = ""
-        while "Type 'help'" not in banner:
+        while not banner.endswith("> "):
             if time.monotonic() > deadline or shell.poll() is not None:
                 raise AssertionError(f"shell did not start (rc={shell.poll()}): {banner}")
-            ready, _, _ = select.select([shell.stdout], [], [], 0.2)
+            ready, _, _ = select.select([shell.stderr], [], [], 0.2)
             if ready:
-                banner += os.read(shell.stdout.fileno(), 4096).decode(errors="replace")
+                banner += os.read(shell.stderr.fileno(), 4096).decode(errors="replace")
         svr.kill()
         svr.wait(timeout=PROC_STOP_TIMEOUT_S)
         # Keep stdin open: closing it would end the shell normally (EOF) before it notices.
@@ -781,7 +794,6 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
         except subprocess.TimeoutExpired:
             shell.kill()
             raise AssertionError("idle shell did not notice that the server went away")
-        assert shell.stderr is not None
         err = shell.stderr.read()
         if shell.returncode != 3 or "openlnk: error: connection lost" not in err:
             raise AssertionError(f"idle shell after server loss: rc={shell.returncode}\n{err}")
@@ -800,6 +812,172 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
     print("[Test F] PASSED")
 
 
+def run_cli_bytes(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+    """Run a command and capture stdout/stderr as raw bytes."""
+    return subprocess.run(cmd, capture_output=True, timeout=CMD_TIMEOUT_S)
+
+
+def require(cond: bool, what: str, proc: subprocess.CompletedProcess) -> None:
+    if not cond:
+        raise AssertionError(f"{what}\n--- stdout ---\n{proc.stdout!r}\n--- stderr ---\n{proc.stderr!r}")
+
+
+def test_cli_quiet_output(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+    """Test G: -q/-v, stdout carries data only, color only when asked for."""
+    print("[Test G] Quiet/verbose output, stdout vs stderr, color...")
+    pipe_prefix = tmp_path / "quiet_pipe"
+    share_dir = tmp_path / "quiet_share"
+    hello_bytes, _ = create_share_fixture(share_dir)
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pipe_prefix), "--dir", str(share_dir), "-v"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pipe_prefix, svr)
+        lnk = [str(openlnk), "--peer-pipe", str(pipe_prefix)]
+        env_plain = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
+        out_file = tmp_path / "quiet_get.out"
+
+        # Default: cat output is byte-identical, no status text on stdout, no old-style prefix.
+        res = run_cli_bytes(lnk + ["cat", "HELLO.TXT"])
+        require(res.returncode == 0 and res.stdout == hello_bytes, "cat stdout must equal the file", res)
+        require(b"[openlnk]" not in res.stderr and b"max_baud" not in res.stderr
+                and b"Connecting" not in res.stderr and b"\x1b" not in res.stderr,
+                "default cat stderr must be calm and plain", res)
+        res = run_cli_bytes(lnk + ["get", "HELLO.TXT", "-o", "-"])
+        require(res.returncode == 0 and res.stdout == hello_bytes, "get -o - stdout must equal the file", res)
+
+        # Default ls: stdout has the listing, stderr nothing.
+        res = run_cli(lnk + ["ls"])
+        require(res.returncode == 0 and "HELLO.TXT" in res.stdout and res.stderr == "",
+                "ls: listing on stdout, nothing on stderr", res)
+        res = run_cli(lnk + ["info"])
+        require(res.returncode == 0 and "Connected" in res.stdout and res.stderr == "",
+                "info: output on stdout, nothing on stderr", res)
+
+        # Default get to a file: stdout empty, one short result line on stderr.
+        res = run_cli(lnk + ["get", "HELLO.TXT", "-o", str(out_file)])
+        require(res.returncode == 0 and res.stdout == "" and out_file.read_bytes() == hello_bytes,
+                "get -o file: stdout must be empty", res)
+        lines = res.stderr.splitlines()
+        require(len(lines) == 1 and lines[0].startswith("Downloaded HELLO.TXT (") and "bytes)" in lines[0],
+                "get: exactly one result line on stderr", res)
+        out_file.unlink()
+
+        # -q: success is silent, also with --quiet; output data is unaffected.
+        for flag in ("-q", "--quiet"):
+            res = run_cli(lnk + [flag, "get", "HELLO.TXT", "-o", str(out_file)])
+            require(res.returncode == 0 and res.stdout == "" and res.stderr == "",
+                    f"{flag} get must be silent", res)
+            out_file.unlink()
+        res = run_cli(lnk + ["-q", "put", str(share_dir / "HELLO.TXT"), "COPY.TXT"])
+        require(res.returncode == 0 and res.stdout == "" and res.stderr == "", "-q put must be silent", res)
+        res = run_cli(lnk + ["-q", "mkdir", "QDIR"])
+        require(res.returncode == 0 and res.stderr == "", "-q mkdir must be silent", res)
+        res = run_cli(lnk + ["-q", "rm", "QDIR"])
+        require(res.returncode == 0 and res.stderr == "", "-q rm must be silent", res)
+        res = run_cli(lnk + ["-q", "rm", "COPY.TXT"])
+        require(res.returncode == 0 and res.stderr == "", "-q rm file must be silent", res)
+        res = run_cli_bytes(lnk + ["-q", "cat", "HELLO.TXT"])
+        require(res.returncode == 0 and res.stdout == hello_bytes and res.stderr == b"",
+                "-q cat still prints the data", res)
+        res = run_cli(lnk + ["-q", "ls"])
+        require(res.returncode == 0 and "HELLO.TXT" in res.stdout and res.stderr == "",
+                "-q ls still prints the listing", res)
+
+        # Errors stay visible with -q, with the usual exit code.
+        res = run_cli(lnk + ["-q", "get", "NOPE.TXT", "-o", str(out_file)])
+        expect_failure("-q get missing file", res, 4, "openlnk", "file not found: NOPE.TXT")
+        res = run_cli([str(openlnk), "-q", "--foo"])
+        expect_failure("-q usage error", res, 2, "openlnk", "unknown option '--foo'", hint="--help")
+
+        # -v: connection line on stderr (plain wording), stdout still pure data.
+        res = run_cli_bytes(lnk + ["-v", "cat", "HELLO.TXT"])
+        require(res.returncode == 0 and res.stdout == hello_bytes
+                and b"Connecting on " in res.stderr and b"baud" in res.stderr
+                and b"max_baud" not in res.stderr, "-v shows the connecting line on stderr", res)
+        res = run_cli(lnk + ["--verbose", "ls"])
+        require(res.returncode == 0 and "Connecting on " in res.stderr and "Connecting" not in res.stdout,
+                "--verbose shows the connecting line on stderr", res)
+        res = run_cli(lnk + ["-vv", "info"])
+        require(res.returncode == 0 and "Connecting on " in res.stderr, "-vv accepted", res)
+
+        # Color: never without a TTY unless forced; NO_COLOR and --color=never win over auto only.
+        res = run_cli(lnk + ["get", "NOPE.TXT", "-o", str(out_file)])
+        require("\x1b" not in res.stderr, "no escape codes when stderr is not a terminal", res)
+        res = subprocess.run(lnk + ["--color=always", "get", "NOPE.TXT", "-o", str(out_file)],
+                             capture_output=True, text=True, timeout=CMD_TIMEOUT_S, env=env_plain)
+        require("\x1b[" in res.stderr and "error:" in res.stderr and res.stdout == "",
+                "--color=always colors the error label on stderr only", res)
+        res = subprocess.run(lnk + ["--color", "never", "get", "NOPE.TXT", "-o", str(out_file)],
+                             capture_output=True, text=True, timeout=CMD_TIMEOUT_S, env=env_plain)
+        require("\x1b" not in res.stderr, "--color never gives plain text", res)
+        env_nc = dict(env_plain, NO_COLOR="1")
+        res = subprocess.run(lnk + ["--color=auto", "get", "NOPE.TXT", "-o", str(out_file)],
+                             capture_output=True, text=True, timeout=CMD_TIMEOUT_S, env=env_nc)
+        require("\x1b" not in res.stderr, "NO_COLOR keeps output plain", res)
+        res = run_cli([str(openlnk), "--color=sometimes", "info"])
+        expect_failure("bad --color value", res, 2, "openlnk", "invalid value 'sometimes' for --color",
+                   hint="--help")
+    finally:
+        stop_server(svr)
+
+    # opensvr: calm default start text, plain wording, no stdout noise.
+    for prog, args in (("default", []), ("quiet", ["-q"]), ("verbose", ["-v"])):
+        pfx = tmp_path / f"quiet_svr_{prog}"
+        svr = subprocess.Popen(
+            [str(opensvr), "--pipe", str(pfx), "--dir", str(share_dir)] + args,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            wait_for_fifos(pfx, svr)
+            time.sleep(0.2)
+            svr.terminate()
+            out, err = svr.communicate(timeout=PROC_STOP_TIMEOUT_S)
+        finally:
+            stop_server(svr)
+        if out != "" or "[opensvr]" in err or "86Box" in err or "Echo-Paced" in err or "\x1b" in err:
+            raise AssertionError(f"opensvr ({prog}): unexpected output\n{out!r}\n{err!r}")
+        if prog == "quiet" and err != "":
+            raise AssertionError(f"opensvr -q must be silent while running:\n{err}")
+        if prog == "default" and ("Listening on" not in err or "Ready" not in err):
+            raise AssertionError(f"opensvr default start lines missing:\n{err}")
+        if prog == "verbose" and "FAT16" not in err:
+            raise AssertionError(f"opensvr -v must show share details:\n{err}")
+
+    # opensvr --lpt1 - sends printer data to stdout, so status text must stay on stderr.
+    pfx = tmp_path / "quiet_svr_lpt"
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pfx), "--dir", str(share_dir), "--lpt1", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pfx, svr)
+        time.sleep(0.2)
+        svr.terminate()
+        out, err = svr.communicate(timeout=PROC_STOP_TIMEOUT_S)
+    finally:
+        stop_server(svr)
+    if out != "" or "LPT1" not in err:
+        raise AssertionError(f"opensvr --lpt1 -: status must be on stderr only\n{out!r}\n{err!r}")
+
+    # Piped shell: stdout holds exactly the file content (prompt and banner go to stderr).
+    pfx = tmp_path / "quiet_shell_pipe"
+    svr = subprocess.Popen(
+        [str(opensvr), "--pipe", str(pfx), "--dir", str(share_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for_fifos(pfx, svr)
+        res = subprocess.run([str(openlnk), "--peer-pipe", str(pfx), "shell"], input=b"cat HELLO.TXT\nquit\n",
+                             capture_output=True, timeout=CMD_TIMEOUT_S)
+        require(res.returncode == 0 and res.stdout.rstrip(b"\n") == hello_bytes.rstrip(b"\n"),
+                "piped shell: stdout must be exactly the file content", res)
+    finally:
+        stop_server(svr)
+    print("[Test G] PASSED")
+
+
 def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="openlnk_e2e_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -810,6 +988,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_posix_fat_write(opensvr, openlnk, tmp_path)
         test_posix_rcopy(opensvr, tmp_path)
         test_cli_errors_and_exit_codes(opensvr, openlnk, tmp_path)
+        test_cli_quiet_output(opensvr, openlnk, tmp_path)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:
