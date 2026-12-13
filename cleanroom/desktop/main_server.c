@@ -39,6 +39,7 @@
 #include "openlnk/version.h"
 #include "vfat_dir.h"
 #include "cli_out.h"
+#include "server_help.h"
 
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
 #include "fxb_embedded.h"
@@ -2159,41 +2160,6 @@ static bool option_needs_value(const char *arg) {
     return false;
 }
 
-static void print_usage(void) {
-    printf("opensvr (libopenlnk %s — MS-DOS 6.22 INTERSVR clean-room server)\n",
-           OLNK_VERSION_STRING);
-    printf("Usage:\n");
-    printf("  opensvr --version\n");
-    printf("  opensvr --self-test\n");
-    printf("  opensvr --port <tty/pty> --image <disk.vhd|disk.img> [options]\n");
-    printf("  opensvr --pipe <prefix>  --dir <folder> [options]\n");
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-    printf("  opensvr --port <tty/pty> --rcopy [fxb.com] <file1> [file2...]\n");
-#else
-    printf("  opensvr --port <tty/pty> --rcopy <fxb.com> <file1> [file2...]\n");
-#endif
-    printf("Options:\n");
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-    printf("  --rcopy <f...>       Bootstrap a bare DOS PC via CTTY COM1 + FXB.COM (embedded)\n");
-#else
-    printf("  --rcopy <fxb> <f...> Bootstrap a bare DOS PC via CTTY COM1 + FXB.COM\n");
-#endif
-    printf("  --image <path>       Attach RAW/VHD FAT12/FAT16 disk image (auto unit)\n");
-    printf("  --dir <folder>       Share host folder as Virtual FAT16 drive (read-write + live refresh)\n");
-    printf("  --drive <L>:<path>   Map image or folder to explicit server letter (e.g. C:~/dos_share)\n");
-    printf("  --lpt1 <path|->      Attach virtual LPT1 printer spooler (file append or '-' for stdout)\n");
-    printf("  --lpt2 <path|->      Attach virtual LPT2 printer spooler (file append or '-' for stdout)\n");
-    printf("  --lpt3 <path|->      Attach virtual LPT3 printer spooler (file append or '-' for stdout)\n");
-    printf("  --label <name>       Optional DOS volume label for --dir shares (up to 11 chars)\n");
-    printf("  --baud <rate>        Max negotiated baud (1200..115200, default 115200)\n");
-    printf("  --read-only          Write-protect all attached drives (returns DOS error 0x8100)\n");
-    printf("  --burst              Allow Burst (no-echo) frame reception (default: Echo-Paced)\n");
-    printf("  --pace-us <us>       Per-byte TX delay in microseconds for --pipe mode (default: 0)\n");
-    printf("  --idle-timeout <ms>  Idle high-baud drop to 9600 bps in ms (default: 60000, 0=off)\n");
-    printf("%s", CLI_COMMON_OPTIONS_HELP);
-    printf("\n%s", CLI_EXIT_STATUS_HELP);
-}
-
 int main(int argc, char **argv) {
     static file_drive_set_t drives;
     static file_printer_set_t printers;
@@ -2222,20 +2188,23 @@ int main(int argc, char **argv) {
     size_t k;
 
     cli_set_program("opensvr");
+    if (argc < 2) {
+        server_help_print_short_usage(stderr);
+        return (int)CLI_EXIT_USAGE;
+    }
     memset(&drives, 0, sizeof(drives));
     memset(&printers, 0, sizeof(printers));
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0) {
-            printf("opensvr %s (libopenlnk C99 zero-alloc MS-DOS 6.22 protocol)\n",
-                   OLNK_VERSION_STRING);
+            cli_print_version();
             return 0;
         }
         if (strcmp(argv[i], "--self-test") == 0) {
             return run_self_test();
         }
         if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
-            print_usage();
+            server_help_print_full(stdout);
             return 0;
         }
         {
@@ -2349,11 +2318,7 @@ int main(int argc, char **argv) {
     verbose = (cli_verbosity() >= CLI_VERBOSE);
 
     if ((port_path == NULL) && (pipe_prefix == NULL)) {
-        if (argc > 1) {
-            return cli_usage_error("no serial port given (use --port <device>)");
-        }
-        print_usage();
-        return 0;
+        return cli_usage_error("no serial port given (use --port <device>)");
     }
 
     if (rcopy_mode) {

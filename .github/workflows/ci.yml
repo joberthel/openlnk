@@ -211,7 +211,7 @@ jobs:
           python3 -c 'import sys; fxb = open(sys.argv[1], "rb").read(); assert fxb in open(sys.argv[2], "rb").read(), "FXB.COM bytes not embedded in opensvr"; print(f"Verified embedded FXB.COM ({len(fxb)} B)")' \
             dos16/FXB.COM cleanroom/build/opensvr
           ./cleanroom/build/opensvr --help > help.txt
-          grep -F "FXB.COM (embedded)" help.txt
+          grep -F "(FXB.COM) is built in" help.txt
 
       - name: Run tests and native E2E suite
         run: |

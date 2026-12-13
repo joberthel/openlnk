@@ -39,6 +39,11 @@ typedef enum {
 /* Sets the program name used as message prefix (call once, first thing in main). */
 void cli_set_program(const char *name);
 
+/* Prints "<prog> <version> (<git revision>)" to stdout, e.g. "openlnk 0.3.2 (abc1234)".
+ * The revision (optionally with "-dirty") comes from -DOPENLNK_GIT_REV at build
+ * time and is left out when unknown (e.g. a build from a source archive). */
+void cli_print_version(void);
+
 /* ---- Verbosity -------------------------------------------------------------
  * quiet:   only errors, warnings and the data the user asked for
  * normal:  plus a short result line after a successful operation

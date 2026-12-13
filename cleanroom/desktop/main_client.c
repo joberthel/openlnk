@@ -25,6 +25,7 @@
 #include "openlnk/storage.h"
 #include "openlnk/version.h"
 #include "cli_out.h"
+#include "client_help.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -3047,11 +3048,12 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
             if ((strcmp(cmd, "quit") == 0) || (strcmp(cmd, "exit") == 0)) {
                 break;
             } else if (strcmp(cmd, "help") == 0) {
-                printf("Commands: info | cd [path] | X: | ls [path] | cat <file> | get <file> <out> |\n"
-                       "          put <local> [remote] | mkdir <dir> | rm <path> | dump <out> [count] |\n"
-                       "          ping | quit\n"
-                       "Remote paths may include a drive (D:\\GAMES) and are relative to the\n"
-                       "current directory unless they start with \\ or /.\n");
+                if (arg1 == NULL) {
+                    client_help_print_shell_overview(stdout);
+                } else if (!client_help_print_command(stdout, arg1, 1)) {
+                    cli_error("unknown command '%s'", arg1);
+                    cli_hint("type 'help' for the list of commands");
+                }
             } else if (strcmp(cmd, "info") == 0) {
                 crc = cmd_info(cli);
             } else if (isalpha((unsigned char)cmd[0]) && (cmd[1] == ':') && (cmd[2] == '\0')) {
@@ -3149,38 +3151,6 @@ static int cmd_shell(olnk_client_t *cli, uint8_t default_unit) {
  * CLI Entrypoint
  * ========================================================================= */
 
-static void print_usage(void) {
-    printf("openlnk (libopenlnk %s — MS-DOS 6.22 INTERLNK clean-room client)\n",
-           OLNK_VERSION_STRING);
-    printf("Usage:\n");
-    printf("  openlnk --version\n");
-    printf("  openlnk --self-test\n");
-    printf("  openlnk --pipe <prefix> [options] <command> [args...]\n");
-    printf("  openlnk --port <tty/pty> [options] <command> [args...]\n");
-    printf("  openlnk --peer-pipe <prefix> [options] <command> [args...]\n");
-    printf("Options:\n");
-    printf("  --baud <rate>        Max negotiated baud (1200..115200, default 115200)\n");
-    printf("  --unit <L|N>         Target server drive letter (e.g. C) or unit index (0..25)\n");
-    printf("                       (a drive in the remote path, e.g. D:\\GAMES\\X.TXT, overrides it)\n");
-    printf("  --retries <N>        Phase A sync retries (default 25)\n");
-    printf("  --force-echo         Force byte-by-byte Echo pacing on TX (for XT/8250 without /V)\n");
-    printf("  --burst              Allow Burst (no-echo) RX from server (default: Echo-Paced RX)\n");
-    printf("  --pace-us <us>       Per-byte TX delay in microseconds for pipe modes\n");
-    printf("%s", CLI_COMMON_OPTIONS_HELP);
-    printf("Commands:\n");
-    printf("  info                                     Connect & display remote drives, BPB, Media ID\n");
-    printf("  ls [subdir]                              List remote FAT12/FAT16 directory\n");
-    printf("  cat <remote_path>                        Print remote file to stdout\n");
-    printf("  get <remote_path> -o <local_file>        Download file from remote FAT12/FAT16 drive\n");
-    printf("  put <local_file> [remote_path]           Upload file to remote FAT12/FAT16 drive\n");
-    printf("  mkdir <remote_path>                      Create directory on remote FAT12/FAT16 drive\n");
-    printf("  rm <remote_path>                         Remove file or empty directory on remote drive\n");
-    printf("  dump -o <out.img> [--start L] [--count N] Dump raw partition sectors to image file\n");
-    printf("  write-sector --lba <L> --in <file> [--verify] Write sector(s) to remote drive\n");
-    printf("  shell                                    Interactive session with automatic keepalives\n");
-    printf("\n%s", CLI_EXIT_STATUS_HELP);
-}
-
 /* True for options that take a value (used to tell "missing value" from "unknown option"). */
 static bool option_needs_value(const char *arg) {
     static const char *const names[] = {
@@ -3196,6 +3166,13 @@ static bool option_needs_value(const char *arg) {
     return false;
 }
 
+/* "<command> needs <what>" plus a hint to the command's own help. Returns CLI_EXIT_USAGE. */
+static int command_needs(const char *command, const char *what) {
+    cli_error_code(CLI_EXIT_USAGE, "%s needs %s", command, what);
+    cli_hint("run 'openlnk %s --help' for usage", command);
+    return (int)CLI_EXIT_USAGE;
+}
+
 /* Validates the command and its arguments before any port is opened.
  * Returns 0 or CLI_EXIT_USAGE (after printing the error). */
 static int check_command_args(const char *command, const char *cmd_arg,
@@ -3205,22 +3182,31 @@ static int check_command_args(const char *command, const char *cmd_arg,
         return 0;
     }
     if ((strcmp(command, "cat") == 0) || (strcmp(command, "mkdir") == 0) ||
-        (strcmp(command, "rm") == 0)) {
-        return (cmd_arg != NULL) ? 0 : cli_usage_error("%s needs a remote path", command);
-    }
-    if (strcmp(command, "get") == 0) {
-        return (cmd_arg != NULL) ? 0 : cli_usage_error("get needs a remote path");
+        (strcmp(command, "rm") == 0) || (strcmp(command, "get") == 0)) {
+        return (cmd_arg != NULL) ? 0 : command_needs(command, "a remote path");
     }
     if (strcmp(command, "put") == 0) {
-        return ((in_path != NULL) || (cmd_arg != NULL)) ? 0 : cli_usage_error("put needs a local file");
+        return ((in_path != NULL) || (cmd_arg != NULL)) ? 0 : command_needs(command, "a local file");
     }
     if (strcmp(command, "dump") == 0) {
-        return (out_path != NULL) ? 0 : cli_usage_error("dump needs an output file (-o <out.img>)");
+        return (out_path != NULL) ? 0 : command_needs(command, "an output file (-o <out.img>)");
     }
     if (strcmp(command, "write-sector") == 0) {
-        return (in_path != NULL) ? 0 : cli_usage_error("write-sector needs an input file (--in <file>)");
+        return (in_path != NULL) ? 0 : command_needs(command, "an input file (--in <file>)");
     }
     return cli_usage_error("unknown command '%s'", command);
+}
+
+/* `openlnk <command> --help` / `openlnk help [command]`: prints help, never connects. */
+static int command_help(const char *command) {
+    if (command == NULL) {
+        client_help_print_full(stdout);
+        return 0;
+    }
+    if (!client_help_print_command(stdout, command, 0)) {
+        return cli_usage_error("unknown command '%s'", command);
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -3246,18 +3232,20 @@ int main(int argc, char **argv) {
     int i;
 
     cli_set_program("openlnk");
+    if (argc < 2) {
+        client_help_print_short_usage(stderr);
+        return (int)CLI_EXIT_USAGE;
+    }
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0) {
-            printf("openlnk %s (libopenlnk C99 zero-alloc MS-DOS 6.22 client)\n",
-                   OLNK_VERSION_STRING);
+            cli_print_version();
             return 0;
         }
         if (strcmp(argv[i], "--self-test") == 0) {
             return run_self_test();
         }
         if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
-            print_usage();
-            return 0;
+            return command_help(command);
         }
         {
             int common = cli_parse_common_option(argc, argv, &i);
@@ -3324,12 +3312,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if ((port_path == NULL) && (pipe_prefix == NULL)) {
-        if (argc > 1) {
-            return cli_usage_error("no serial port given (use --port <device>)");
+    if ((command != NULL) && (strcmp(command, "help") == 0)) {
+        if (cmd_arg2 != NULL) {
+            return cli_usage_error("unexpected extra argument '%s'", cmd_arg2);
         }
-        print_usage();
-        return 0;
+        return command_help(cmd_arg);
     }
     if (command == NULL) {
         command = "info";
@@ -3341,6 +3328,9 @@ int main(int argc, char **argv) {
         if (urc != 0) {
             return urc;
         }
+    }
+    if ((port_path == NULL) && (pipe_prefix == NULL)) {
+        return cli_usage_error("no serial port given (use --port <device>)");
     }
 
     {

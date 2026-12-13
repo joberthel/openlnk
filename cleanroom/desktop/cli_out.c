@@ -5,6 +5,7 @@
 /* cleanroom/desktop/cli_out.c - see cli_out.h */
 
 #include "cli_out.h"
+#include "openlnk/version.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -283,3 +284,11 @@ int cli_port_open_failed(const char *port) {
     return (int)CLI_EXIT_CONNECT;
 }
 #endif
+
+void cli_print_version(void) {
+#if defined(OPENLNK_GIT_REV)
+    printf("%s %s (%s)\n", g_prog, OLNK_VERSION_STRING, OPENLNK_GIT_REV);
+#else
+    printf("%s %s\n", g_prog, OLNK_VERSION_STRING);
+#endif
+}

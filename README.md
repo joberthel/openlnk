@@ -162,9 +162,17 @@ opensvr.exe --port COM3 --dir C:\dos_share
 | `-q`, `--quiet` | Print only errors and warnings |
 | `-v`, `--verbose` | Show more detail (`-vv`: protocol events) |
 | `--color <when>` | `auto` (default), `always` or `never` |
-| `--self-test` | Run the built-in self-test |
+| `-h`, `--help` | Show the help (running `opensvr` without arguments prints a short usage and exits with `2`) |
+| `--version` | Show the version and the Git revision, e.g. `opensvr 0.3.2 (abc1234)` |
 
-Advanced options (`--pipe`, `--burst`, `--pace-us`) are described in `opensvr --help`.
+Advanced options, for developers and testing (also listed in `opensvr --help`):
+
+| Option | Description |
+| :--- | :--- |
+| `--pipe <prefix>` | Use named pipes `<prefix>.in` / `<prefix>.out` instead of a serial port, e.g. for 86Box (Linux and macOS) |
+| `--burst` | Accept data without byte-by-byte echo (faster on good links) |
+| `--pace-us <us>` | Wait this many microseconds after each byte sent, in pipe mode (default `0`) |
+| `--self-test` | Run the built-in self-test and exit |
 
 **Limits of `--dir` shares:** the folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond that are not visible to DOS, and the FAT16 root directory holds 511 entries (subfolders can have any number). `opensvr` prints a warning when something is left out. File names are mapped to 8.3 names (long names get unique `NAME~1.EXT`-style names). DOS-created names with characters above 0x7F are assumed to be CP437 and stored as UTF-8 on the host (skipped on Windows hosts); names with special characters (`: * ? " < > |`, control characters, leading `.`) or reserved device names (`CON`, `NUL`, `COM1`, ...) are not synced.
 
@@ -184,7 +192,7 @@ Works like `INTERSVR /RCOPY`. This lets you copy files onto a DOS PC that has no
 
 `opensvr` first types a small receiver (`FXB.COM`) into the DOS PC at 2400 bps. The receiver then fetches the files at 38400 bps with checksums and gives the console back to the DOS PC when it's done. On slow PCs (8088/V30) this takes a little longer, since `opensvr` automatically switches to a slower, byte-by-byte confirmed transfer.
 
-The release binaries have `FXB.COM` built in. If you built `opensvr` yourself, either pass the receiver as the first file (`--rcopy path/to/FXB.COM OPENLNK.SYS ...`) or embed it at build time with `-DOPENLNK_FXB_COM=path/to/FXB.COM`.
+The release binaries have `FXB.COM` built in. If you built `opensvr` yourself, either pass the receiver as the first file (`--rcopy path/to/FXB.COM OPENLNK.SYS ...`; the help then shows `--rcopy <fxb.com> <file>...`) or embed it at build time with `-DOPENLNK_FXB_COM=path/to/FXB.COM`.
 
 ---
 
@@ -208,6 +216,7 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `dump -o <image.img>` | Save a whole remote drive as a disk image |
 | `write-sector --lba <n> --in <file>` | Write raw sectors (for experts) |
 | `shell` | Interactive session; the connection stays open while you're idle |
+| `help [command]` | Show help for a command (same as `<command> --help`) |
 
 | Option | Description |
 | :--- | :--- |
@@ -215,11 +224,29 @@ openlnk --port <device> [--unit <drive>] <command> [args...]
 | `--unit <L>` | Remote drive letter (`C`) or unit number (`0`–`25`); default: the first drive that's ready |
 | `--baud <rate>` | Maximum speed (default `115200`) |
 | `--force-echo` | Slower but safer transfers for very old PCs (XT/8250) |
+| `-o`, `--out <file>` | Output file (`get`, `dump`) |
+| `--in <file>`, `--lba <sector>`, `--verify` | Input file, first sector and read-back check for `write-sector` |
+| `--start <sector>`, `--count <n>` | Sector range for `dump` |
 | `-q`, `--quiet` | Print only errors, warnings and the requested data |
 | `-v`, `--verbose` | Also show connection details |
 | `--color <when>` | `auto` (default), `always` or `never` |
+| `-h`, `--help` | Show the help |
+| `--version` | Show the version and the Git revision, e.g. `openlnk 0.3.2 (abc1234)` |
 
-Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT -o readme.txt` (`/` and `\` both work). A drive in the path overrides `--unit`. More options: `openlnk --help`.
+Advanced options, for developers and testing (also listed in `openlnk --help`):
+
+| Option | Description |
+| :--- | :--- |
+| `--pipe <prefix>` | Use named pipes `<prefix>.in` / `<prefix>.out` instead of a serial port, e.g. for 86Box (Linux and macOS) |
+| `--peer-pipe <prefix>` | Like `--pipe`, but connect to an `opensvr --pipe <prefix>` running on the same computer |
+| `--burst` | Don't ask for byte-by-byte echo when receiving (faster on good links) |
+| `--pace-us <us>` | Wait this many microseconds after each byte sent, in pipe modes (default `0`) |
+| `--retries <n>` | Connection attempts before giving up (default `25`) |
+| `--self-test` | Run the built-in self-test and exit |
+
+Remote paths can include the drive letter and subfolders, e.g. `openlnk --port COM3 get D:/GAMES/README.TXT -o readme.txt` (`/` and `\` both work). A drive in the path overrides `--unit`.
+
+Help is built in: `openlnk --help` lists all commands and options, and `openlnk <command> --help` (or `openlnk help <command>`) shows usage, a description and examples for one command without connecting. Inside the `shell`, `help` lists the commands and `help <command>` shows the same text. Running `openlnk` without arguments prints a short usage and exits with `2`. The version is shown with `--version`; the Git revision in brackets (with `-dirty` for uncommitted changes) is left out when the program was built outside a Git checkout.
 
 In the `shell`, you move around like in DOS: `D:` switches drives, `cd GAMES`, `cd ..` and `cd \` change the directory, and relative paths start from there:
 

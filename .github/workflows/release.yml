@@ -265,10 +265,10 @@ jobs:
           "$OPENLNK" --self-test
           ver_svr="$("$OPENSVR" --version)"
           echo "$ver_svr"
-          printf '%s\n' "$ver_svr" | grep -Fq "opensvr ${RELEASE_VERSION} "
+          printf '%s\n' "$ver_svr" | grep -Eq "^opensvr ${RELEASE_VERSION}( |\$)"
           ver_cli="$("$OPENLNK" --version)"
           echo "$ver_cli"
-          printf '%s\n' "$ver_cli" | grep -Fq "openlnk ${RELEASE_VERSION} "
+          printf '%s\n' "$ver_cli" | grep -Eq "^openlnk ${RELEASE_VERSION}( |\$)"
           if [ "${{ runner.os }}" = "Windows" ]; then PY=python; else PY=python3; fi
           "$PY" -c 'import sys; fxb = open(sys.argv[1], "rb").read(); assert fxb in open(sys.argv[2], "rb").read(), "FXB.COM bytes not embedded in opensvr"; print(f"Verified embedded FXB.COM ({len(fxb)} B) in {sys.argv[2]}")' \
             fxb/FXB.COM "$OPENSVR"

@@ -36,8 +36,37 @@ endif()
 set(OPENLNK_FXB_COM "" CACHE FILEPATH
     "Optional path to a built FXB.COM to embed into opensvr (lets --rcopy run without an FXB.COM argument)")
 
+# Git revision shown by --version. Skipped (version only) when git is missing
+# or this is not a git checkout, e.g. a release tarball.
+set(OPENLNK_GIT_REV "")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _openlnk_rev
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _openlnk_rev_rc
+        ERROR_QUIET)
+    if(_openlnk_rev_rc EQUAL 0 AND _openlnk_rev MATCHES "^[0-9a-f]+$")
+        set(OPENLNK_GIT_REV "${_openlnk_rev}")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" update-index -q --refresh
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_QUIET ERROR_QUIET)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" diff-index --quiet HEAD --
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE _openlnk_dirty_rc
+            OUTPUT_QUIET ERROR_QUIET)
+        if(NOT _openlnk_dirty_rc EQUAL 0)
+            set(OPENLNK_GIT_REV "${OPENLNK_GIT_REV}-dirty")
+        endif()
+    endif()
+endif()
+
 if(OPENLNK_BUILD_DESKTOP)
-    add_executable(opensvr desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c)
+    add_executable(opensvr desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/server_help.c)
     target_link_libraries(opensvr PRIVATE openlnk_static)
 
     if(OPENLNK_FXB_COM)
@@ -64,11 +93,18 @@ if(OPENLNK_BUILD_DESKTOP)
         message(STATUS "opensvr: embedding FXB.COM (${_fxb_size} bytes) from ${OPENLNK_FXB_COM}")
     endif()
 
-    add_executable(openlnk desktop/main_client.c desktop/cli_out.c)
+    add_executable(openlnk desktop/main_client.c desktop/cli_out.c desktop/client_help.c)
     target_link_libraries(openlnk PRIVATE openlnk_static)
 
     add_executable(openlnk-vector-check desktop/vector_check.c)
     target_link_libraries(openlnk-vector-check PRIVATE openlnk_static)
+
+    if(OPENLNK_GIT_REV)
+        # CMake escapes the quotes for each generator (including MSVC).
+        foreach(tool_target opensvr openlnk)
+            target_compile_definitions(${tool_target} PRIVATE "OPENLNK_GIT_REV=\"${OPENLNK_GIT_REV}\"")
+        endforeach()
+    endif()
 
     foreach(tool_target opensvr openlnk openlnk-vector-check)
         if(MSVC)

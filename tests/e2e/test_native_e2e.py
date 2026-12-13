@@ -618,9 +618,127 @@ def expect_failure(
         )
 
 
+HELP_JARGON = ("clean-room", "libopenlnk", "zero-alloc", "Phase A", "Echo-Paced", "BPB", "0x8100")
+HELP_SECTIONS = ("Usage:", "Options:", "Examples:", "Advanced options", "Exit status:")
+# Every option the parsers accept (besides the shared -q/-v/--color, which are checked too).
+OPENLNK_OPTIONS = (
+    "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "--in", "--lba", "--start", "--count",
+    "--verify", "--pipe", "--peer-pipe", "--burst", "--pace-us", "--retries", "--self-test",
+    "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
+)
+OPENSVR_OPTIONS = (
+    "--port", "--dir", "--image", "--drive", "--label", "--read-only", "--lpt1", "--lpt2", "--lpt3",
+    "--baud", "--idle-timeout", "--rcopy", "--pipe", "--burst", "--pace-us", "--self-test",
+    "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
+)
+OPENLNK_COMMANDS = ("info", "ls", "cat", "get", "put", "mkdir", "rm", "dump", "write-sector", "shell", "help")
+
+
+def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
+    """Slice 1.1: no-argument usage, --help, per-command help and --version (no peer needed)."""
+    import re
+
+    for prog, exe, options in (("openlnk", openlnk, OPENLNK_OPTIONS), ("opensvr", opensvr, OPENSVR_OPTIONS)):
+        # No arguments: short usage on stderr, exit 2, nothing on stdout.
+        res = run_cli([str(exe)])
+        lines = res.stderr.splitlines()
+        if res.returncode != 2 or res.stdout != "" or not (2 <= len(lines) <= 4) \
+                or not lines[0].startswith(f"usage: {prog}") or f"run '{prog} --help'" not in res.stderr:
+            raise AssertionError(f"{prog} without arguments: rc={res.returncode}\n{res.stdout}\n{res.stderr}")
+
+        # Full help: stdout, exit 0, all sections, no jargon, short lines, every option.
+        for flag in ("--help", "-h"):
+            res = run_cli([str(exe), flag])
+            if res.returncode != 0 or res.stderr != "":
+                raise AssertionError(f"{prog} {flag}: rc={res.returncode}\n{res.stderr}")
+        text = res.stdout
+        for section in HELP_SECTIONS:
+            if section not in text:
+                raise AssertionError(f"{prog} --help lacks section '{section}':\n{text}")
+        if prog == "openlnk" and "Commands" not in text:
+            raise AssertionError(f"openlnk --help lacks the command list:\n{text}")
+        for word in HELP_JARGON:
+            if word.lower() in text.lower():
+                raise AssertionError(f"{prog} --help contains jargon '{word}':\n{text}")
+        for line in text.splitlines():
+            if len(line) >= 80:
+                raise AssertionError(f"{prog} --help line too long ({len(line)}): {line}")
+        for opt in options:
+            if not re.search(r"(^|[\s,])" + re.escape(opt) + r"([\s,<=]|$)", text, re.M):
+                raise AssertionError(f"{prog} --help does not mention {opt}:\n{text}")
+        if text.index("Advanced options") > text.index("Exit status:"):
+            raise AssertionError(f"{prog} --help: Advanced options must come before Exit status")
+        advanced = text[text.index("Advanced options"):text.index("Exit status:")]
+        for opt in ("--pipe", "--burst", "--pace-us", "--self-test"):
+            if opt not in advanced:
+                raise AssertionError(f"{prog} --help: {opt} belongs to the Advanced options:\n{advanced}")
+
+        # --version: "<prog> X.Y.Z" optionally followed by "(<git rev>[-dirty])".
+        res = run_cli([str(exe), "--version"])
+        if res.returncode != 0 or res.stderr != "" or \
+                not re.fullmatch(rf"{prog} \d+\.\d+\.\d+( \([0-9a-f]+(-dirty)?\))?\n", res.stdout):
+            raise AssertionError(f"{prog} --version: rc={res.returncode}\n{res.stdout!r}\n{res.stderr}")
+
+    # opensvr documents --rcopy without a mandatory FXB.COM argument (or says it is needed).
+    res = run_cli([str(opensvr), "--help"])
+    if "(FXB.COM) is built in" in res.stdout:  # build with an embedded receiver
+        want = ("opensvr --port <device> --rcopy <file>...", "--rcopy OPENLNK.SYS OPENLNK.EXE")
+        unwanted = ("<fxb.com>", "--rcopy FXB.COM")
+    else:
+        want = ("opensvr --port <device> --rcopy <fxb.com> <file>...", "--rcopy FXB.COM OPENLNK.SYS")
+        unwanted = ("is built in",)
+    for needle in want:
+        if needle not in res.stdout:
+            raise AssertionError(f"opensvr --help lacks '{needle}':\n{res.stdout}")
+    for needle in unwanted:
+        if needle in res.stdout:
+            raise AssertionError(f"opensvr --help must not contain '{needle}' in this build:\n{res.stdout}")
+
+    # Per-command help works without --port and never tries to connect.
+    full = run_cli([str(openlnk), "--help"]).stdout
+    for cmd in OPENLNK_COMMANDS:
+        if not re.search(rf"^  {re.escape(cmd)}\s", full, re.M):
+            raise AssertionError(f"openlnk --help does not list command '{cmd}'")
+        outputs = []
+        for argv in ([cmd, "--help"], ["help", cmd]):
+            res = run_cli([str(openlnk)] + argv)
+            if res.returncode != 0 or res.stderr != "" or "Usage:" not in res.stdout \
+                    or cmd not in res.stdout:
+                raise AssertionError(f"openlnk {' '.join(argv)}: rc={res.returncode}\n{res.stdout}\n{res.stderr}")
+            for line in res.stdout.splitlines():
+                if len(line) >= 80:
+                    raise AssertionError(f"openlnk {' '.join(argv)}: line too long ({len(line)}): {line}")
+            outputs.append(res.stdout)
+        if outputs[0] != outputs[1]:
+            raise AssertionError(f"openlnk {cmd} --help and 'help {cmd}' differ")
+    res = run_cli([str(openlnk), "get", "--help"])
+    for needle in ("Usage: openlnk [options] get <remote-file>", "Examples:", "-o"):
+        if needle not in res.stdout:
+            raise AssertionError(f"openlnk get --help lacks '{needle}':\n{res.stdout}")
+    res = run_cli([str(openlnk), "dir", "--help"])
+    if res.returncode != 0 or "ls [folder]" not in res.stdout:
+        raise AssertionError(f"openlnk dir --help (alias of ls): rc={res.returncode}\n{res.stdout}")
+    res = run_cli([str(openlnk), "help"])
+    if res.returncode != 0 or res.stdout != full:
+        raise AssertionError(f"openlnk help should print the full help:\n{res.stdout}")
+
+    # Unknown help topics are usage errors.
+    res = run_cli([str(openlnk), "help", "foo"])
+    expect_failure("openlnk help foo", res, 2, "openlnk", "unknown command 'foo'", hint="openlnk --help")
+    res = run_cli([str(openlnk), "foo", "--help"])
+    expect_failure("openlnk foo --help", res, 2, "openlnk", "unknown command 'foo'", hint="openlnk --help")
+
+    # Missing command arguments point to the command's own help.
+    for cmd in ("get", "cat", "put", "mkdir", "rm", "dump", "write-sector"):
+        res = run_cli([str(openlnk), cmd])
+        expect_failure(f"openlnk {cmd} without arguments", res, 2, "openlnk", f"{cmd} needs",
+                       hint=f"run 'openlnk {cmd} --help'")
+
+
 def check_cli_errors_without_connection(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     """Error format and exit codes that do not need a peer."""
     missing_port = "COM98" if sys.platform == "win32" else str(tmp_path / "no_such_port")
+    check_cli_invocation_and_help(opensvr, openlnk)
 
     # Usage errors: exit 2, stderr only, no full help dump.
     for prog, exe in (("openlnk", openlnk), ("opensvr", opensvr)):
@@ -634,7 +752,7 @@ def check_cli_errors_without_connection(opensvr: Path, openlnk: Path, tmp_path: 
                        hint=f"run '{prog} --help' for usage")
     res = run_cli([str(openlnk), "--port", missing_port, "get"])
     expect_failure("openlnk get without path", res, 2, "openlnk", "get needs a remote path",
-                   hint="openlnk --help")
+                   hint="openlnk get --help")
     res = run_cli([str(openlnk), "--port", missing_port, "frobnicate"])
     expect_failure("openlnk unknown command", res, 2, "openlnk", "unknown command 'frobnicate'",
                    hint="openlnk --help")
@@ -742,7 +860,17 @@ def test_cli_errors_and_exit_codes(opensvr: Path, openlnk: Path, tmp_path: Path)
         # Usage errors are caught before connecting (fast, exit 2).
         res = run_cli(lnk + ["get"])
         expect_failure("get without path (connected setup)", res, 2, "openlnk", "get needs a remote path",
-                       hint="openlnk --help")
+                       hint="openlnk get --help")
+
+        # Shell help: `help` lists the commands, `help get` shows the per-command text.
+        res = run_cli(lnk + ["shell"], input_text="help\nhelp get\nhelp nosuch\nquit\n")
+        if res.returncode != 0:
+            raise AssertionError(f"shell help exit code {res.returncode}\n{res.stdout}\n{res.stderr}")
+        for needle in ("Commands:", "mkdir", "Usage: get <remote-file> <local-file>", "Examples:"):
+            if needle not in res.stdout:
+                raise AssertionError(f"shell help stdout lacks '{needle}':\n{res.stdout}")
+        if "openlnk: error: unknown command 'nosuch'" not in res.stderr:
+            raise AssertionError(f"shell 'help nosuch' did not report an error:\n{res.stderr}")
 
         # Shell: a failing command reports the error but the shell goes on; exit 0.
         res = run_cli(lnk + ["shell"], input_text="cat NOPE.TXT\nbogus\nls\nquit\n")
