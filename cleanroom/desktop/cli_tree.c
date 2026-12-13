@@ -30,8 +30,19 @@
 /* ---- Pure helpers ------------------------------------------------------------- */
 
 int cli_tree_join(char *out, size_t cap, const char *dir, const char *name) {
-    int n = (dir[0] == '\0') ? snprintf(out, cap, "%s", name) : snprintf(out, cap, "%s/%s", dir, name);
-    return (n > 0) && ((size_t)n < cap);
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    size_t sep = (dl > 0U) ? 1U : 0U;
+    if ((cap == 0U) || ((dl + sep + nl) >= cap)) {
+        return 0; /* does not fit */
+    }
+    memmove(out, dir, dl); /* memmove: out may alias dir */
+    if (sep != 0U) {
+        out[dl] = '/';
+    }
+    memcpy(out + dl + sep, name, nl);
+    out[dl + sep + nl] = '\0';
+    return (dl + sep + nl) > 0U;
 }
 
 size_t cli_tree_dos_path_len(const char *base_dos, const char *rel) {
@@ -491,7 +502,7 @@ static const uint16_t cp437_high[128] = {
 static int is_device_base(const char *b, size_t n) {
     static const char *const fixed[] = { "CON", "PRN", "AUX", "NUL" };
     size_t i;
-    char u[4];
+    char u[5];
     if ((n != 3U) && (n != 4U)) {
         return 0;
     }

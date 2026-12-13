@@ -2558,7 +2558,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    opensvr, openlnk = resolve_binaries(args.build_dir)
+    opensvr, openlnk = resolve_binaries(args.build_dir.resolve())
     print(f"Using opensvr={opensvr}, openlnk={openlnk} (platform={sys.platform})")
 
     if sys.platform == "win32":

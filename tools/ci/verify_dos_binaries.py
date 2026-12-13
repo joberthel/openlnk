@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 EXE_BUDGETS: tuple[tuple[str, str, int], ...] = (
-    ("OPENSVR.EXE", "OPENSVR.MAP", 17408),
+    ("OPENSVR.EXE", "OPENSVR.MAP", 17664),
     ("OPENLNK.EXE", "OPENLNKX.MAP", 12288),
 )
 

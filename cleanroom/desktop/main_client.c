@@ -1740,8 +1740,9 @@ static void drive_label(olnk_client_t *cli, uint8_t unit, char out[16]) {
     (void)snprintf(out, 16U, "%s", ginfo.volume_label);
     n = strlen(out);
     while ((n > 0U) && (out[n - 1U] == ' ')) {
-        out[--n] = '\0';
+        --n;
     }
+    out[n] = '\0'; /* n < 16: strlen of a 16-byte buffer written by snprintf */
 }
 
 static int lost_link_error(char letter) {
@@ -2344,7 +2345,7 @@ static bool fat_put_impl(
     uint16_t parent_cluster = 0U;
     uint8_t pat83[11];
     char leaf_name[16];
-    fat_dirent_t existing;
+    fat_dirent_t existing = {0};
     uint32_t slot_lba = 0UL;
     uint16_t slot_off = 0U;
     uint16_t old_start_cluster = 0U;
@@ -3033,7 +3034,7 @@ static int cmd_put_tree(
     cli_tree_issues_t bad;
     cli_tree_issues_t exists;
     cli_tree_issues_t mismatch;
-    fat_dirent_t ent;
+    fat_dirent_t ent = {0};
     char lroot[1024];
     char target_buf[256];
     char base[400];
