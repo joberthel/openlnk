@@ -330,8 +330,7 @@ static bool fill_drive_info_from_bpb(const olnk_dos_bpb_t *in_bpb, olnk_drive_in
     data_sec = (total_sec > data_start) ? (total_sec - data_start) : 0UL;
     clusters = data_sec / (uint32_t)bpb.sectors_per_cluster;
 
-    memcpy(out->volume_label, "NO NAME    ", 11U);
-    out->volume_label[11] = '\0';
+    out->volume_label[0] = '\0';
     memcpy(out->filesystem_type, (clusters < 4085UL) ? "FAT12   " : "FAT16   ", 8U);
     out->filesystem_type[8] = '\0';
     return true;
@@ -356,12 +355,60 @@ static bool parse_relaxed_dos_vbr(const uint8_t *vbr, olnk_drive_info_t *out) {
     }
     if (vbr[38] == 0x29U) {
         out->volume_serial = olnk_read_u32_le(&vbr[39]);
-        memcpy(out->volume_label, &vbr[43], 11U);
-        out->volume_label[11] = '\0';
+        if (memcmp(&vbr[43], "NO NAME    ", 11U) != 0) {
+            memcpy(out->volume_label, &vbr[43], 11U);
+            out->volume_label[11] = '\0';
+        }
         memcpy(out->filesystem_type, &vbr[54], 8U);
         out->filesystem_type[8] = '\0';
     }
     return true;
+}
+
+/* Scan the FAT12/FAT16 root directory for an ATTR_VOLUME_ID (0x08) entry.
+ * This is the authoritative MS-DOS volume label (works on DOS 3.x / ROM-DOS
+ * without a 0x29 extended VBR, and picks up labels changed by LABEL.EXE). */
+static void probe_root_volume_label(
+    olnk_dos_disk_set_t *set,
+    uint8_t unit,
+    olnk_drive_info_t *di
+) {
+    uint16_t bps = di->bpb.bytes_per_sector;
+    uint32_t root_lba;
+    uint16_t root_secs;
+    uint16_t s;
+
+    if ((bps < 32U) || (bps > (uint16_t)sizeof(set->vbr_scratch))) {
+        return;
+    }
+    root_lba = (uint32_t)di->bpb.reserved_sectors +
+               ((uint32_t)di->bpb.num_fats * (uint32_t)di->bpb.sectors_per_fat);
+    root_secs = (uint16_t)(((uint32_t)di->bpb.root_entries * 32UL + (uint32_t)bps - 1UL) /
+                           (uint32_t)bps);
+    if (root_secs > 32U) {
+        root_secs = 32U;
+    }
+    for (s = 0U; s < root_secs; ++s) {
+        uint16_t off;
+        if ((hw_abs_read(set, unit, root_lba + (uint32_t)s, 1U, set->vbr_scratch) &
+             OLNK_DOS_STATUS_ERROR) != 0U) {
+            return;
+        }
+        for (off = 0U; (uint16_t)(off + 32U) <= bps; off = (uint16_t)(off + 32U)) {
+            const uint8_t *ent = &set->vbr_scratch[off];
+            if (ent[0] == 0x00U) {
+                return;
+            }
+            if (ent[0] == 0xE5U) {
+                continue;
+            }
+            if ((ent[11] != 0x0FU) && ((ent[11] & 0x08U) != 0U)) {
+                memcpy(di->volume_label, ent, 11U);
+                di->volume_label[11] = '\0';
+                return;
+            }
+        }
+    }
 }
 
 static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
@@ -375,7 +422,8 @@ static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
     bool parsed = false;
 
     if ((st & OLNK_DOS_STATUS_ERROR) == 0U) {
-        if (can_read && olnk_fat_parse_vbr(set->vbr_scratch, di)) {
+        if (can_read && (set->vbr_scratch[510] == 0x55U) && (set->vbr_scratch[511] == 0xAAU) &&
+            parse_relaxed_dos_vbr(set->vbr_scratch, di)) {
             parsed = true;
         }
 #if defined(__WATCOMC__) && defined(__DOS__)
@@ -396,8 +444,10 @@ static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
                     if ((watcom_ioctl_get_media_id((uint16_t)(unit + 1U), mid_buf) != 0U) &&
                         (olnk_decode_generic_ioctl_mid(mid_buf, sizeof(mid_buf), &mid) == OLNK_OK)) {
                         di->volume_serial = mid.serial_number;
-                        memcpy(di->volume_label, mid.volume_label, 11U);
-                        di->volume_label[11] = '\0';
+                        if (memcmp(mid.volume_label, "NO NAME    ", 11U) != 0) {
+                            memcpy(di->volume_label, mid.volume_label, 11U);
+                            di->volume_label[11] = '\0';
+                        }
                         memcpy(di->filesystem_type, mid.filesystem_type, 8U);
                         di->filesystem_type[8] = '\0';
                     }
@@ -408,6 +458,9 @@ static uint16_t probe_unit_vbr(olnk_dos_disk_set_t *set, uint8_t unit) {
 #endif
         if (!parsed && can_read) {
             parsed = parse_relaxed_dos_vbr(set->vbr_scratch, di);
+        }
+        if (parsed && can_read) {
+            probe_root_volume_label(set, unit, di);
         }
         if (!parsed) {
             st = OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_MEDIA);

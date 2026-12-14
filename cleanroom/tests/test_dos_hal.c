@@ -1443,17 +1443,18 @@ static void test_dos_disk_add_all_local(void) {
     calls_before = g_mock_disk.int25_calls;
     CHECK(ops.media_check(0U, 0xF0U, &ms, &info, ops.user_data) == OLNK_DOS_STATUS_DONE,
           "removable A: media_check probes once");
-    CHECK((ms == (uint8_t)OLNK_MEDIA_CHANGED) && (g_mock_disk.int25_calls == calls_before + 1UL),
-          "removable A: media_check reads sector 0 once");
+    CHECK((ms == (uint8_t)OLNK_MEDIA_CHANGED) && (g_mock_disk.int25_calls > calls_before),
+          "removable A: media_check probes disk");
+    calls_before = g_mock_disk.int25_calls;
     CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
           "removable A: build_bpb reuses fresh media_check result");
-    CHECK(g_mock_disk.int25_calls == calls_before + 1UL,
+    CHECK(g_mock_disk.int25_calls == calls_before,
           "removable A: build_bpb after media_check performs zero extra INT 25h reads");
 
     /* Second build_bpb without an intervening media_check must re-probe fresh */
     CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
           "removable A: second standalone build_bpb succeeds");
-    CHECK(g_mock_disk.int25_calls == calls_before + 2UL,
+    CHECK(g_mock_disk.int25_calls > calls_before,
           "removable A: second build_bpb re-probes after one-shot cache is consumed");
 
     /* Failed media_check must NOT poison a later direct build_bpb once a disk is inserted */
@@ -1462,10 +1463,28 @@ static void test_dos_disk_add_all_local(void) {
               OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_DRIVE_NOT_READY),
           "removable A: not-ready media_check returns 0x8102");
     g_mock_disk.ready = true;
+    calls_before = g_mock_disk.int25_calls;
     CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
           "removable A: direct build_bpb detects newly inserted disk after prior error");
-    CHECK(g_mock_disk.int25_calls == calls_before + 3UL,
+    CHECK(g_mock_disk.int25_calls > calls_before,
           "removable A: direct build_bpb after failed media_check probes hardware fresh");
+
+    /* DOS 3.x / MS-ROMDOS volume without 0x29 extended VBR: label from root directory */
+    g_mock_disk.sectors[0][38] = 0x00U; /* no DOS 4.0 extended boot signature */
+    memset(g_mock_disk.sectors[5], 0, OLNK_SECTOR_SIZE); /* root_lba = 1 + 2*2 = 5 */
+    memcpy(&g_mock_disk.sectors[5][0], "MS-ROMDOS  ", 11U);
+    g_mock_disk.sectors[5][11] = 0x08U; /* ATTR_VOLUME_ID */
+    CHECK(ops.media_check(0U, 0xF0U, &ms, &info, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "DOS 3.x volume with root-dir label probes cleanly");
+    CHECK(memcmp(info.volume_label, "MS-ROMDOS  ", 11U) == 0,
+          "root-dir ATTR_VOLUME_ID label read for DOS 3.x / ROM-DOS volume");
+
+    /* Unlabeled DOS 3.x volume must have empty label (not 'NO NAME') */
+    memset(g_mock_disk.sectors[5], 0, OLNK_SECTOR_SIZE);
+    CHECK(ops.media_check(0U, 0xF0U, &ms, &info, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "unlabeled DOS 3.x volume probes cleanly");
+    CHECK(info.volume_label[0] == '\0',
+          "unlabeled volume leaves volume_label empty instead of NO NAME");
 }
 
 /* F4: INT 25h writes one NATIVE sector; for drives with more than 512 B/sector
