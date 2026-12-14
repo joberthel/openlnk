@@ -331,7 +331,7 @@ void client_help_print_full(FILE *out) {
           "  --peer-pipe <prefix> Same, but connect to 'opensvr --pipe <prefix>'\n"
           "                       running on this computer\n"
           "  --burst              Do not ask for byte-by-byte echo when receiving\n"
-          "                       (faster on good links; default: echo)\n"
+          "                       (default; use --force-echo to require echo)\n"
           "  --pace-us <us>       Wait this many microseconds after each byte\n"
           "                       sent, in pipe modes (default 0)\n"
           "  --retries <n>        Connection attempts before giving up\n"

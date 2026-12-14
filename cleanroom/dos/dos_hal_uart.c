@@ -209,15 +209,19 @@ bool olnk_dos_uart_set_baud(olnk_dos_uart_t *uart, uint32_t baudrate) {
     return true;
 }
 
-/* Shared polled-LSR wait with BIOS 18.2 Hz tick timeout (used by RX and TX) */
+/* Shared polled-LSR wait with lazy BIOS 18.2 Hz tick timeout (used by RX and TX).
+ * Spins briefly on LSR first so 115200 bps inter-byte waits (87 us) never pay
+ * for 16-bit DIV (ms_to_bios_ticks) or BDA tick reads. */
 static bool uart_wait_lsr_bit(
     olnk_dos_uart_t *uart,
     uint8_t mask,
-    uint16_t wait_ticks,
+    uint32_t timeout_ms,
     bool count_errors
 ) {
     uint16_t lsr_port = (uint16_t)(uart->io_base + OLNK_UART_REG_LSR);
     uint32_t start_tick = 0UL;
+    uint16_t wait_ticks = 0U;
+    uint8_t fast_spins = (timeout_ms == 0UL) ? 1U : 255U;
     bool have_start = false;
 
     for (;;) {
@@ -228,10 +232,15 @@ static bool uart_wait_lsr_bit(
         if ((lsr & mask) != 0U) {
             return true;
         }
-        if (wait_ticks == 0U) {
+        if (timeout_ms == 0UL) {
             return false;
         }
+        if (fast_spins > 0U) {
+            fast_spins -= 1U;
+            continue;
+        }
         if (!have_start) {
+            wait_ticks = ms_to_bios_ticks(timeout_ms);
             start_tick = olnk_dos_get_ticks(uart);
             have_start = true;
         } else if (ticks_elapsed(start_tick, olnk_dos_get_ticks(uart)) >= (uint32_t)wait_ticks) {
@@ -245,7 +254,6 @@ static int dos_transport_read(uint8_t *buf, size_t len, uint32_t timeout_ms, voi
     uint16_t rbr_port;
     size_t n = 0U;
     size_t max_len;
-    uint16_t wait_ticks;
 
     if ((uart == NULL) || (buf == NULL) || (len == 0U)) {
         return 0;
@@ -253,10 +261,9 @@ static int dos_transport_read(uint8_t *buf, size_t len, uint32_t timeout_ms, voi
 
     rbr_port = (uint16_t)(uart->io_base + OLNK_UART_REG_RBR_THR);
     max_len = (len > (size_t)OLNK_MAX_PAYLOAD_SIZE) ? (size_t)OLNK_MAX_PAYLOAD_SIZE : len;
-    wait_ticks = ms_to_bios_ticks(timeout_ms);
 
     while (n < max_len) {
-        if (!uart_wait_lsr_bit(uart, OLNK_UART_LSR_DR, (n == 0U) ? wait_ticks : 0U, true)) {
+        if (!uart_wait_lsr_bit(uart, OLNK_UART_LSR_DR, (n == 0U) ? timeout_ms : 0UL, true)) {
             break;
         }
         buf[n++] = HW_IN8(uart, rbr_port);
@@ -270,7 +277,6 @@ static int dos_transport_write(const uint8_t *buf, size_t len, uint32_t timeout_
     uint16_t thr_port;
     size_t sent = 0U;
     size_t max_len;
-    uint16_t wait_ticks;
 
     if ((uart == NULL) || (buf == NULL) || (len == 0U)) {
         return 0;
@@ -278,14 +284,19 @@ static int dos_transport_write(const uint8_t *buf, size_t len, uint32_t timeout_
 
     thr_port = (uint16_t)(uart->io_base + OLNK_UART_REG_RBR_THR);
     max_len = (len > (size_t)OLNK_MAX_PAYLOAD_SIZE) ? (size_t)OLNK_MAX_PAYLOAD_SIZE : len;
-    wait_ticks = ms_to_bios_ticks(timeout_ms);
 
     while (sent < max_len) {
-        if (!uart_wait_lsr_bit(uart, OLNK_UART_LSR_THRE, wait_ticks, false)) {
+        uint8_t burst;
+        if (!uart_wait_lsr_bit(uart, OLNK_UART_LSR_THRE, timeout_ms, false)) {
             break;
         }
-        HW_OUT8(uart, thr_port, buf[sent]);
-        sent += 1U;
+        /* THRE=1 means TX FIFO is empty (16 bytes free on 16550A, 1 byte on 8250) */
+        burst = uart->has_fifo ? 16U : 1U;
+        while ((sent < max_len) && (burst > 0U)) {
+            HW_OUT8(uart, thr_port, buf[sent]);
+            sent += 1U;
+            burst -= 1U;
+        }
     }
 
     return (int)sent;

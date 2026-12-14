@@ -1403,6 +1403,16 @@ static uint8_t mock_drive_query(uint8_t drive, void *ctx) {
 static void test_dos_disk_add_all_local(void) {
     static olnk_dos_disk_set_t set;
     olnk_dos_disk_hooks_t hooks;
+    olnk_storage_ops_t ops;
+    olnk_drive_info_t info;
+    olnk_dos_bpb_t bpb;
+    uint8_t ms = 0U;
+    uint32_t calls_before;
+
+    memset(&g_mock_disk, 0, sizeof(g_mock_disk));
+    g_mock_disk.present = true;
+    g_mock_disk.ready = true;
+    build_fat16_vbr(g_mock_disk.sectors[0], SIM_DISK_SECTORS, 0xCAFE1234UL, "LOCALTEST  ");
 
     memset(&hooks, 0, sizeof(hooks));
     hooks.abs_read = mock_int25_read;
@@ -1416,6 +1426,46 @@ static void test_dos_disk_add_all_local(void) {
     CHECK(!set.enabled[3] && !set.enabled[4], "remote D: and SUBST E: skipped");
     CHECK(set.enabled[5] && (set.drive_count == 6U), "F: shared, drive_count covers it");
     CHECK(!set.info[0].ready, "removable A: is not probed at start-up");
+
+    /* Fixed drive C: must skip INT 25h on media_check and build_bpb once ready */
+    ops = olnk_dos_disk_ops(&set);
+    calls_before = g_mock_disk.int25_calls;
+    CHECK(ops.media_check(2U, 0xF8U, &ms, &info, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "fixed C: media_check succeeds from cache");
+    CHECK((ms == (uint8_t)OLNK_MEDIA_UNCHANGED) && (g_mock_disk.int25_calls == calls_before),
+          "fixed C: media_check performs zero INT 25h reads");
+    CHECK(ops.build_bpb(2U, 0xF8U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "fixed C: build_bpb succeeds from cache");
+    CHECK(g_mock_disk.int25_calls == calls_before,
+          "fixed C: build_bpb performs zero INT 25h reads");
+
+    /* Removable A: media_check probes once; immediate build_bpb reuses that probe */
+    calls_before = g_mock_disk.int25_calls;
+    CHECK(ops.media_check(0U, 0xF0U, &ms, &info, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "removable A: media_check probes once");
+    CHECK((ms == (uint8_t)OLNK_MEDIA_CHANGED) && (g_mock_disk.int25_calls == calls_before + 1UL),
+          "removable A: media_check reads sector 0 once");
+    CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "removable A: build_bpb reuses fresh media_check result");
+    CHECK(g_mock_disk.int25_calls == calls_before + 1UL,
+          "removable A: build_bpb after media_check performs zero extra INT 25h reads");
+
+    /* Second build_bpb without an intervening media_check must re-probe fresh */
+    CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "removable A: second standalone build_bpb succeeds");
+    CHECK(g_mock_disk.int25_calls == calls_before + 2UL,
+          "removable A: second build_bpb re-probes after one-shot cache is consumed");
+
+    /* Failed media_check must NOT poison a later direct build_bpb once a disk is inserted */
+    g_mock_disk.ready = false;
+    CHECK(ops.media_check(0U, 0xF0U, &ms, &info, ops.user_data) ==
+              OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_DRIVE_NOT_READY),
+          "removable A: not-ready media_check returns 0x8102");
+    g_mock_disk.ready = true;
+    CHECK(ops.build_bpb(0U, 0xF0U, &bpb, ops.user_data) == OLNK_DOS_STATUS_DONE,
+          "removable A: direct build_bpb detects newly inserted disk after prior error");
+    CHECK(g_mock_disk.int25_calls == calls_before + 3UL,
+          "removable A: direct build_bpb after failed media_check probes hardware fresh");
 }
 
 /* F4: INT 25h writes one NATIVE sector; for drives with more than 512 B/sector

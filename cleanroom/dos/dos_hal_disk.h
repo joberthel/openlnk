@@ -43,12 +43,20 @@ typedef struct {
     void *ctx;
 } olnk_dos_disk_hooks_t;
 
+/* Per-unit cached state flags in olnk_dos_disk_set_t.unit_flags[] */
+#define OLNK_DOS_UNIT_FIXED          0x01U /* known non-removable drive */
+#define OLNK_DOS_UNIT_STD_IO         0x02U /* use 16-bit INT 25h/26h directly */
+#define OLNK_DOS_UNIT_MEDIA_CHECKED  0x04U /* fresh probe_unit_vbr() from media_check */
+
 typedef struct {
     bool enabled[OLNK_MAX_DRIVES];
-    olnk_drive_info_t info[OLNK_MAX_DRIVES];
+    uint8_t unit_flags[OLNK_MAX_DRIVES];
     uint8_t drive_count;
     bool read_only;
+#if !defined(__WATCOMC__) || !defined(__DOS__)
     olnk_dos_disk_hooks_t hooks;
+#endif
+    olnk_drive_info_t info[OLNK_MAX_DRIVES];
     /* INT 25h writes one NATIVE sector here. probe_unit_vbr() only reads when
      * the drive's sector size fits; keep it the LAST member (defense in depth
      * against overruns reaching hooks/info). */

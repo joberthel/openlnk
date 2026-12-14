@@ -56,6 +56,7 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
     uint8_t max_baud_idx = (uint8_t)OLNK_BAUD_115200;
     bool read_only = false;
     bool echo_mode = true;
+    bool echo_explicit = false;
     bool explicit_drives = false;
     olnk_transport_t tr;
     int i;
@@ -83,8 +84,10 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
             read_only = true;
         } else if (olnk_ascii_ieq_prefix(arg, "/BURST") && (arg[6] == '\0')) {
             echo_mode = false;
+            echo_explicit = true;
         } else if (olnk_ascii_ieq_prefix(arg, "/V") && (arg[2] == '\0')) {
             echo_mode = true;
+            echo_explicit = true;
         } else if (olnk_ascii_isalpha(arg[0]) && (arg[1] == ':') && (arg[2] == '\0')) {
             uint8_t unit = (uint8_t)(olnk_ascii_toupper(arg[0]) - 'A');
             g_dos_disks.read_only = read_only;
@@ -118,6 +121,10 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
 
     if (olnk_server_init(&g_dos_server, tr, olnk_dos_disk_ops(&g_dos_disks)) != OLNK_OK) {
         return 1;
+    }
+
+    if (!echo_explicit) {
+        echo_mode = !g_dos_uart.has_fifo;
     }
 
     g_dos_server.link.max_baud_idx = max_baud_idx;
@@ -162,13 +169,6 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
             int n;
             uint32_t now_tick;
 
-            if (olnk_dos_kbhit()) {
-                uint8_t ch = olnk_dos_getch();
-                if ((ch == 27U) || (ch == (uint8_t)'q') || (ch == (uint8_t)'Q') || (ch == 3U)) {
-                    break;
-                }
-            }
-
             n = g_dos_server.link.transport.read(
                 rx_buf, sizeof(rx_buf), 0U, g_dos_server.link.transport.user_data);
             if (n > 0) {
@@ -191,6 +191,12 @@ int OLNK_DOS_MAIN_FN(int argc, char **argv) {
                 now_tick = olnk_dos_get_ticks(&g_dos_uart);
                 if (now_tick != last_tick) {
                     last_tick = now_tick;
+                    if (olnk_dos_kbhit()) {
+                        uint8_t ch = olnk_dos_getch();
+                        if ((ch == 27U) || (ch == (uint8_t)'q') || (ch == (uint8_t)'Q') || (ch == 3U)) {
+                            break;
+                        }
+                    }
                     olnk_server_tick(&g_dos_server, OLNK_BIOS_TICK_MS);
                 }
             }

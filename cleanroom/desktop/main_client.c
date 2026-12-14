@@ -796,17 +796,94 @@ static bool select_default_unit(olnk_client_t *cli, uint8_t *out_unit) {
     return false;
 }
 
-static bool remote_fat_mount(olnk_client_t *cli, uint8_t unit, remote_fat_vol_t *vol) {
-    olnk_build_bpb_resp_t bresp;
-    olnk_media_check_resp_t mresp;
+static bool remote_fat_init_from_bpb(
+    uint8_t unit,
+    const olnk_dos_bpb_t *bpb,
+    remote_fat_vol_t *vol
+) {
     uint32_t data_sectors;
     uint32_t clusters;
 
     memset(vol, 0, sizeof(*vol));
     vol->unit = unit;
 
+    {
+        uint16_t b = bpb->bytes_per_sector;
+        if ((b < CLI_MIN_BPS) || (b > CLI_MAX_BPS) || ((b & (uint16_t)(b - 1U)) != 0U)) {
+            cli_error("drive %c: (unit %u) reports unsupported sector size %u "
+                    "(need a power of two in %u..%u)",
+                    (char)('A' + (char)unit), (unsigned int)unit, (unsigned int)b,
+                    (unsigned int)CLI_MIN_BPS, (unsigned int)CLI_MAX_BPS);
+            return false;
+        }
+        if ((bpb->sectors_per_cluster == 0U) || (bpb->num_fats == 0U) ||
+            (bpb->sectors_per_fat == 0U) || (bpb->reserved_sectors == 0U)) {
+            cli_error("drive %c: (unit %u) reports an invalid BPB "
+                    "(sectors/cluster=%u fats=%u sectors/FAT=%u reserved=%u)",
+                    (char)('A' + (char)unit), (unsigned int)unit,
+                    (unsigned int)bpb->sectors_per_cluster,
+                    (unsigned int)bpb->num_fats,
+                    (unsigned int)bpb->sectors_per_fat,
+                    (unsigned int)bpb->reserved_sectors);
+            return false;
+        }
+    }
+    vol->bpb = *bpb;
+    vol->bps = bpb->bytes_per_sector;
+    vol->total_sectors = (bpb->total_sectors_16 != 0U)
+                             ? (uint32_t)bpb->total_sectors_16
+                             : bpb->total_sectors_32;
+    vol->fat_start_lba = (uint32_t)bpb->reserved_sectors;
+    vol->root_start_lba = vol->fat_start_lba +
+                          (uint32_t)bpb->num_fats * (uint32_t)bpb->sectors_per_fat;
+    vol->root_sectors = ((uint32_t)bpb->root_entries * 32UL + (uint32_t)vol->bps - 1UL) /
+                        (uint32_t)vol->bps;
+    vol->data_start_lba = vol->root_start_lba + vol->root_sectors;
+
+    data_sectors = (vol->total_sectors > vol->data_start_lba)
+                       ? (vol->total_sectors - vol->data_start_lba)
+                       : 0UL;
+    clusters = (bpb->sectors_per_cluster != 0U)
+                   ? (data_sectors / (uint32_t)bpb->sectors_per_cluster)
+                   : 0UL;
+    vol->is_fat12 = (clusters < 4085UL);
+    {
+        uint32_t fat_bytes = (uint32_t)bpb->sectors_per_fat * (uint32_t)vol->bps;
+        uint32_t fat_limit = vol->is_fat12
+                                 ? ((fat_bytes * 2UL) / 3UL)
+                                 : (fat_bytes / 2UL);
+        uint32_t data_max = (clusters >= 1UL) ? (clusters + 1UL) : 1UL;
+        uint32_t spec_max = vol->is_fat12 ? 0x0FF6UL : 0xFFF6UL;
+        vol->max_cluster = data_max;
+        if ((fat_limit > 0UL) && ((fat_limit - 1UL) < vol->max_cluster)) {
+            vol->max_cluster = fat_limit - 1UL;
+        }
+        if (spec_max < vol->max_cluster) {
+            vol->max_cluster = spec_max;
+        }
+    }
+    vol->fat_cache_secs = 0U;
+    return true;
+}
+
+static bool remote_fat_mount(olnk_client_t *cli, uint8_t unit, remote_fat_vol_t *vol) {
+    olnk_build_bpb_resp_t bresp;
+    olnk_media_check_resp_t mresp;
+
     /* Run MEDIA_CHECK first (mirrors MS-DOS block driver sequence before BUILD_BPB) */
-    (void)olnk_client_media_check(cli, unit, 0xF8U, &mresp);
+    if (olnk_client_media_check(cli, unit, 0xF8U, &mresp) != OLNK_OK) {
+        cli_error_code(CLI_EXIT_CONNECT, "lost contact with the server while reading drive %c:",
+                       (char)('A' + (char)unit));
+        cli_hint("check the cable and that opensvr (or INTERSVR) is still running");
+        return false;
+    }
+    if (((mresp.status & OLNK_DOS_STATUS_ERROR) != 0U) &&
+        ((mresp.status & 0x00FFU) == OLNK_DOS_ERR_DRIVE_NOT_READY)) {
+        cli_error("cannot read drive %c: (%s, status 0x%04X)",
+                  (char)('A' + (char)unit), dos_err_name(mresp.status),
+                  (unsigned int)mresp.status);
+        return false;
+    }
 
     if (olnk_client_build_bpb(cli, unit, 0xF8U, &bresp) != OLNK_OK) {
         cli_error_code(CLI_EXIT_CONNECT, "lost contact with the server while reading drive %c:",
@@ -827,63 +904,7 @@ static bool remote_fat_mount(olnk_client_t *cli, uint8_t unit, remote_fat_vol_t 
         return false;
     }
 
-    {
-        uint16_t b = bresp.bpb.bytes_per_sector;
-        if ((b < CLI_MIN_BPS) || (b > CLI_MAX_BPS) || ((b & (uint16_t)(b - 1U)) != 0U)) {
-            cli_error("drive %c: (unit %u) reports unsupported sector size %u "
-                    "(need a power of two in %u..%u)",
-                    (char)('A' + (char)unit), (unsigned int)unit, (unsigned int)b,
-                    (unsigned int)CLI_MIN_BPS, (unsigned int)CLI_MAX_BPS);
-            return false;
-        }
-        if ((bresp.bpb.sectors_per_cluster == 0U) || (bresp.bpb.num_fats == 0U) ||
-            (bresp.bpb.sectors_per_fat == 0U) || (bresp.bpb.reserved_sectors == 0U)) {
-            cli_error("drive %c: (unit %u) reports an invalid BPB "
-                    "(sectors/cluster=%u fats=%u sectors/FAT=%u reserved=%u)",
-                    (char)('A' + (char)unit), (unsigned int)unit,
-                    (unsigned int)bresp.bpb.sectors_per_cluster,
-                    (unsigned int)bresp.bpb.num_fats,
-                    (unsigned int)bresp.bpb.sectors_per_fat,
-                    (unsigned int)bresp.bpb.reserved_sectors);
-            return false;
-        }
-    }
-    vol->bpb = bresp.bpb;
-    vol->bps = bresp.bpb.bytes_per_sector;
-    vol->total_sectors = (bresp.bpb.total_sectors_16 != 0U)
-                             ? (uint32_t)bresp.bpb.total_sectors_16
-                             : bresp.bpb.total_sectors_32;
-    vol->fat_start_lba = (uint32_t)bresp.bpb.reserved_sectors;
-    vol->root_start_lba = vol->fat_start_lba +
-                          (uint32_t)bresp.bpb.num_fats * (uint32_t)bresp.bpb.sectors_per_fat;
-    vol->root_sectors = ((uint32_t)bresp.bpb.root_entries * 32UL + (uint32_t)vol->bps - 1UL) /
-                        (uint32_t)vol->bps;
-    vol->data_start_lba = vol->root_start_lba + vol->root_sectors;
-
-    data_sectors = (vol->total_sectors > vol->data_start_lba)
-                       ? (vol->total_sectors - vol->data_start_lba)
-                       : 0UL;
-    clusters = (bresp.bpb.sectors_per_cluster != 0U)
-                   ? (data_sectors / (uint32_t)bresp.bpb.sectors_per_cluster)
-                   : 0UL;
-    vol->is_fat12 = (clusters < 4085UL);
-    {
-        uint32_t fat_bytes = (uint32_t)bresp.bpb.sectors_per_fat * (uint32_t)vol->bps;
-        uint32_t fat_limit = vol->is_fat12
-                                 ? ((fat_bytes * 2UL) / 3UL)
-                                 : (fat_bytes / 2UL);
-        uint32_t data_max = (clusters >= 1UL) ? (clusters + 1UL) : 1UL;
-        uint32_t spec_max = vol->is_fat12 ? 0x0FF6UL : 0xFFF6UL;
-        vol->max_cluster = data_max;
-        if ((fat_limit > 0UL) && ((fat_limit - 1UL) < vol->max_cluster)) {
-            vol->max_cluster = fat_limit - 1UL;
-        }
-        if (spec_max < vol->max_cluster) {
-            vol->max_cluster = spec_max;
-        }
-    }
-    vol->fat_cache_secs = 0U;
-    return true;
+    return remote_fat_init_from_bpb(unit, &bresp.bpb, vol);
 }
 
 static bool remote_fat_next_cluster(
@@ -1758,6 +1779,7 @@ static int cmd_info(olnk_client_t *cli, bool force_free) {
     size_t i;
     size_t nd = 0U;
     size_t skipped = 0U;
+    bool link_degraded = false;
     unsigned long baud = (unsigned long)olnk_baud_index_to_bps(cli->link.current_baud_idx);
     char *text;
 
@@ -1787,10 +1809,42 @@ static int cmd_info(olnk_client_t *cli, bool force_free) {
         d->read_only = ((entry & OLNK_MAP_READONLY_BIT) != 0U);
         d->free_bytes = -1;
 
-        (void)olnk_client_media_check(cli, u, 0xF8U, &mchk);
-        (void)olnk_client_build_bpb(cli, u, 0xF8U, &bpb);
-        if (((bpb.status & OLNK_DOS_STATUS_ERROR) != 0U) || !bpb.has_bpb) {
-            continue; /* shown as "not ready" */
+        if (link_degraded) {
+            continue; /* link already disturbed by an earlier drive (e.g. nested INTERLNK) */
+        }
+        {
+            uint32_t err_before = cli->link.frames_rx_err;
+            olnk_status_t mst = olnk_client_media_check(cli, u, 0xF8U, &mchk);
+            cli_debug("info %c: (unit %u) media_check st=%d dos=0x%04X ms=0x%02X rx_err=+%lu",
+                      d->letter, (unsigned int)u, (int)mst,
+                      (unsigned int)mchk.status, (unsigned int)mchk.media_status,
+                      (unsigned long)(cli->link.frames_rx_err - err_before));
+            if (mst == OLNK_ERR_HAL_IO) {
+                return lost_link_error(d->letter);
+            }
+            if (mst != OLNK_OK) {
+                link_degraded = true;
+                continue;
+            }
+            if ((mchk.status & OLNK_DOS_STATUS_ERROR) != 0U) {
+                continue; /* shown as "not ready" without a redundant BUILD_BPB probe */
+            }
+        }
+        {
+            olnk_status_t bst = olnk_client_build_bpb(cli, u, 0xF8U, &bpb);
+            cli_debug("info %c: (unit %u) build_bpb st=%d dos=0x%04X has_bpb=%u",
+                      d->letter, (unsigned int)u, (int)bst,
+                      (unsigned int)bpb.status, bpb.has_bpb ? 1U : 0U);
+            if (bst == OLNK_ERR_HAL_IO) {
+                return lost_link_error(d->letter);
+            }
+            if (bst != OLNK_OK) {
+                link_degraded = true;
+                continue;
+            }
+            if (((bpb.status & OLNK_DOS_STATUS_ERROR) != 0U) || !bpb.has_bpb) {
+                continue; /* shown as "not ready" */
+            }
         }
         {
             remote_fat_vol_t *vol = (remote_fat_vol_t *)malloc(sizeof(*vol));
@@ -1802,14 +1856,10 @@ static int cmd_info(olnk_client_t *cli, bool force_free) {
             }
             /* A drive that cannot be read is shown as such; only a lost link ends the command. */
             cli_set_muted(1);
-            mounted = remote_fat_mount(cli, u, vol);
+            mounted = remote_fat_init_from_bpb(u, &bpb.bpb, vol);
             if (!mounted) {
-                int code = cli_fail();
                 cli_set_muted(0);
                 free(vol);
-                if (code == (int)CLI_EXIT_CONNECT) {
-                    return lost_link_error(d->letter);
-                }
                 (void)snprintf(d->problem, sizeof(d->problem), "unsupported format");
                 continue;
             }
@@ -1842,7 +1892,11 @@ static int cmd_info(olnk_client_t *cli, bool force_free) {
             }
         }
         drive_label(cli, u, d->label);
-        (void)olnk_client_get_media_id(cli, u, &mid_st, &mid);
+        {
+            olnk_status_t gmt = olnk_client_get_media_id(cli, u, &mid_st, &mid);
+            cli_debug("info %c: (unit %u) get_media_id st=%d dos=0x%04X",
+                      d->letter, (unsigned int)u, (int)gmt, (unsigned int)mid_st);
+        }
         if ((mid_st & OLNK_DOS_STATUS_ERROR) == 0U) {
             d->has_serial = 1;
             d->serial = mid.serial_number;
@@ -4533,7 +4587,7 @@ int main(int argc, char **argv) {
     uint16_t sync_retries = 25U;
     uint32_t pace_us = 0UL;
     bool force_echo = false;
-    bool rx_echo = true;
+    bool rx_echo = false;
     bool unit_explicit = false;
     uint8_t target_unit = 0U;
     const char *command = NULL;
@@ -4622,7 +4676,9 @@ int main(int argc, char **argv) {
             pace_us = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--force-echo") == 0) {
             force_echo = true;
+            rx_echo = true;
         } else if (strcmp(argv[i], "--burst") == 0) {
+            force_echo = false;
             rx_echo = false;
         } else if (((strcmp(argv[i], "-o") == 0) || (strcmp(argv[i], "--out") == 0)) && ((i + 1) < argc)) {
             if (out_path != NULL) {

@@ -494,14 +494,17 @@ olnk_status_t olnk_decode_media_check_resp(const uint8_t *buf, size_t len, olnk_
     if ((buf == NULL) || (out == NULL)) {
         return OLNK_ERR_INVALID_ARG;
     }
-    if (len != OLNK_LEN_MEDIA_CHECK_RESP) {
+    if (len < 2U) {
         return OLNK_ERR_INVALID_FRAME;
     }
+    memset(out, 0, sizeof(*out));
     out->status = olnk_read_u16_le(&buf[0]);
-    out->media_status = buf[2];
-    memcpy(out->volume_label, &buf[3], 12U);
-    out->volume_label[11] = '\0';
-    out->volume_serial = olnk_read_u32_le(&buf[15]);
+    out->media_status = (len >= 3U) ? buf[2] : (uint8_t)OLNK_MEDIA_UNSURE;
+    if (len >= OLNK_LEN_MEDIA_CHECK_RESP) {
+        memcpy(out->volume_label, &buf[3], 12U);
+        out->volume_label[11] = '\0';
+        out->volume_serial = olnk_read_u32_le(&buf[15]);
+    }
     return OLNK_OK;
 }
 
