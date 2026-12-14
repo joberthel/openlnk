@@ -529,9 +529,6 @@ static uint16_t ddisk_get_info(uint8_t unit, olnk_drive_info_t *out, void *ud) {
     if ((set == NULL) || (out == NULL) || (unit >= OLNK_MAX_DRIVES) || (!set->enabled[unit])) {
         return OLNK_DOS_MAKE_ERROR(OLNK_DOS_ERR_UNKNOWN_UNIT);
     }
-    if (!set->info[unit].ready) {
-        (void)probe_unit_vbr(set, unit);
-    }
     *out = set->info[unit];
     return OLNK_DOS_STATUS_DONE;
 }
