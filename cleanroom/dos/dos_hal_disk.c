@@ -604,7 +604,7 @@ static uint16_t ddisk_media_check(
     *out_info = set->info[unit];
 
     if ((st & OLNK_DOS_STATUS_ERROR) != 0U) {
-        set->unit_flags[unit] &= (uint8_t)~OLNK_DOS_UNIT_MEDIA_CHECKED;
+        set->unit_flags[unit] &= (uint8_t)(0xFFU & ~OLNK_DOS_UNIT_MEDIA_CHECKED);
         *out_ms = (uint8_t)OLNK_MEDIA_UNSURE;
         return st;
     }
@@ -633,7 +633,7 @@ static uint16_t ddisk_build_bpb(
     if (((set->unit_flags[unit] & OLNK_DOS_UNIT_FIXED) != 0U) && set->info[unit].ready) {
         /* Fixed drive already probed and ready: reuse cached BPB */
     } else if ((set->unit_flags[unit] & OLNK_DOS_UNIT_MEDIA_CHECKED) != 0U) {
-        set->unit_flags[unit] &= (uint8_t)~OLNK_DOS_UNIT_MEDIA_CHECKED;
+        set->unit_flags[unit] &= (uint8_t)(0xFFU & ~OLNK_DOS_UNIT_MEDIA_CHECKED);
     } else {
         uint16_t st = probe_unit_vbr(set, unit);
         if ((st & OLNK_DOS_STATUS_ERROR) != 0U) {
@@ -664,7 +664,7 @@ static uint16_t ddisk_read_sectors(
     if (sector_count == 0U) {
         return OLNK_DOS_STATUS_DONE;
     }
-    set->unit_flags[unit] &= (uint8_t)~OLNK_DOS_UNIT_MEDIA_CHECKED;
+    set->unit_flags[unit] &= (uint8_t)(0xFFU & ~OLNK_DOS_UNIT_MEDIA_CHECKED);
     st = hw_abs_read(set, unit, start_lba, sector_count, out_buf);
     if (((st & OLNK_DOS_STATUS_ERROR) == 0U) && (out_xfer != NULL)) {
         *out_xfer = sector_count;
@@ -697,7 +697,7 @@ static uint16_t ddisk_write_sectors(
     if (sector_count == 0U) {
         return OLNK_DOS_STATUS_DONE;
     }
-    set->unit_flags[unit] &= (uint8_t)~OLNK_DOS_UNIT_MEDIA_CHECKED;
+    set->unit_flags[unit] &= (uint8_t)(0xFFU & ~OLNK_DOS_UNIT_MEDIA_CHECKED);
     st = hw_abs_write(set, unit, start_lba, sector_count, in_buf);
     if ((st & OLNK_DOS_STATUS_ERROR) == 0U) {
         if (start_lba == 0UL) {

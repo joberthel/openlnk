@@ -374,7 +374,7 @@ def test_posix_fat_write(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
     print("[Test D] PASSED")
 
 
-def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
+def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> bool:
     """Test E: --rcopy E2E against Python Mock DOS Peer (or error if FXB.COM is not embedded)."""
     print("[Test E] --rcopy E2E against Mock DOS Peer...")
     rcopy_pipe = tmp_path / "rcopy_pipe"
@@ -560,6 +560,14 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
         raise AssertionError("opensvr --rcopy timed out")
 
     peer_thread.join(timeout=2.0)
+    if svr.returncode == 2 and "this opensvr build has no embedded FXB.COM" in stderr:
+        if stdout != "" or "rebuild with -DOPENLNK_FXB_COM=path/to/FXB.COM" not in stderr:
+            raise AssertionError(
+                f"Unexpected --rcopy error output without embedded FXB.COM:\n"
+                f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            )
+        print("[Test E] PASSED (no embedded FXB.COM; verified usage error)")
+        return False
     if peer_errors:
         raise AssertionError(f"Mock DOS peer failed: {peer_errors[0]!r}")
     if svr.returncode != 0:
@@ -579,6 +587,7 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
         )
 
     print("[Test E] PASSED")
+    return True
 
 
 def run_cli(cmd: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -2291,7 +2300,9 @@ def _default_stop_signals() -> None:
         signal.signal(sig, signal.SIG_DFL)
 
 
-def test_server_start_stop(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
+def test_server_start_stop(
+    opensvr: Path, openlnk: Path, tmp_path: Path, *, has_fxb: bool = True
+) -> None:
     """Test M: start summary, session lines, stop on SIGINT/SIGTERM with --dir changes saved."""
     import signal
 
@@ -2418,7 +2429,8 @@ def test_server_start_stop(opensvr: Path, openlnk: Path, tmp_path: Path) -> None
         stop_server(svr)
 
     test_server_lost_port(opensvr, tmp_path)
-    test_rcopy_interrupt(opensvr, tmp_path)
+    if has_fxb:
+        test_rcopy_interrupt(opensvr, tmp_path)
     print("[Test M] PASSED")
 
 
@@ -2495,7 +2507,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_posix_pty_serial(opensvr, openlnk, tmp_path, hello_bytes)
         test_posix_read_only(opensvr, openlnk, tmp_path)
         test_posix_fat_write(opensvr, openlnk, tmp_path)
-        test_posix_rcopy(opensvr, tmp_path)
+        has_fxb = test_posix_rcopy(opensvr, tmp_path)
         test_cli_errors_and_exit_codes(opensvr, openlnk, tmp_path)
         test_cli_quiet_output(opensvr, openlnk, tmp_path)
         test_cli_progress(opensvr, openlnk, tmp_path)
@@ -2508,7 +2520,7 @@ def run_posix_tests(opensvr: Path, openlnk: Path) -> None:
         test_cli_ls_info(opensvr, openlnk, tmp_path)
         test_cli_info_drives(opensvr, openlnk, tmp_path)
         test_cli_shell_absolute_paths(opensvr, openlnk, tmp_path)
-        test_server_start_stop(opensvr, openlnk, tmp_path)
+        test_server_start_stop(opensvr, openlnk, tmp_path, has_fxb=has_fxb)
 
 
 def run_windows_tests(opensvr: Path, openlnk: Path) -> None:
