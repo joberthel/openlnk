@@ -213,6 +213,18 @@ static bool dos_fat_next(
     return true;
 }
 
+static void dos_put_pct(uint8_t pct) {
+    olnk_dos_puts("\r  ");
+    if (pct < 100U) {
+        olnk_dos_putc(' ');
+    }
+    if (pct < 10U) {
+        olnk_dos_putc(' ');
+    }
+    olnk_dos_put_u32((uint32_t)pct);
+    olnk_dos_putc('%');
+}
+
 static int dos_cmd_get(uint8_t unit, const char *remote_name, const char *local_name) {
     olnk_build_bpb_resp_t bpb;
     olnk_sector_io_resp_t ior;
@@ -225,6 +237,8 @@ static int dos_cmd_get(uint8_t unit, const char *remote_name, const char *local_
     uint32_t s;
     uint16_t cur_c = 0U;
     uint32_t remain = 0UL;
+    uint32_t total_size = 0UL;
+    uint8_t last_pct = 255U;
     bool found = false;
     uint32_t fat_cache_lba = 0UL;
     uint16_t fat_cache_secs = 0U;
@@ -294,6 +308,12 @@ static int dos_cmd_get(uint8_t unit, const char *remote_name, const char *local_
         return 1;
     }
 
+    total_size = remain;
+    if (total_size > 0UL) {
+        dos_put_pct(0U);
+        last_pct = 0U;
+    }
+
     while ((remain > 0UL) && (cur_c >= 2U) && (cur_c < (is_fat12 ? 0x0FF8U : 0xFFF8U))) {
         uint32_t cl_lba = data_lba + ((uint32_t)(cur_c - 2U) * (uint32_t)bpb.bpb.sectors_per_cluster);
         uint8_t k;
@@ -304,13 +324,34 @@ static int dos_cmd_get(uint8_t unit, const char *remote_name, const char *local_
                      OLNK_SECTOR_SIZE, g_sec_buf, (uint32_t)OLNK_SECTOR_SIZE, &ior) != OLNK_OK) ||
                 ((ior.status & OLNK_DOS_STATUS_ERROR) != 0U) ||
                 (olnk_dos_file_write(&out_file, g_sec_buf, to_w) != to_w)) {
+                if (last_pct != 255U) {
+                    olnk_dos_putc('\n');
+                }
                 (void)olnk_dos_file_close(&out_file);
                 return 1;
             }
             remain -= (uint32_t)to_w;
+            if (total_size > 0UL) {
+                uint32_t done = total_size - remain;
+                uint8_t pct;
+                if (remain == 0UL) {
+                    pct = 100U;
+                } else if (total_size < 0x01000000UL) {
+                    pct = (uint8_t)((done * 100UL) / total_size);
+                } else {
+                    pct = (uint8_t)(((done >> 8) * 100UL) / (total_size >> 8));
+                }
+                if (pct != last_pct) {
+                    dos_put_pct(pct);
+                    last_pct = pct;
+                }
+            }
         }
         if (remain > 0UL) {
             if (!dos_fat_next(unit, &bpb.bpb, is_fat12, cur_c, &fat_cache_lba, &fat_cache_secs, &cur_c)) {
+                if (last_pct != 255U) {
+                    olnk_dos_putc('\n');
+                }
                 (void)olnk_dos_file_close(&out_file);
                 return 1;
             }
@@ -318,7 +359,13 @@ static int dos_cmd_get(uint8_t unit, const char *remote_name, const char *local_
     }
 
     if (!olnk_dos_file_close(&out_file)) {
+        if (last_pct != 255U) {
+            olnk_dos_putc('\n');
+        }
         return 1;
+    }
+    if (last_pct != 255U) {
+        olnk_dos_putc('\r');
     }
     olnk_dos_puts("Copied ");
     olnk_dos_putc((char)('A' + (char)unit));
