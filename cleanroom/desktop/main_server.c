@@ -1478,6 +1478,8 @@ static void server_print_start(
     cli_info("Waiting for the DOS PC... (press Ctrl-C to stop)");
 }
 
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
+
 static void rcopy_extract_dos_name(const char *path, char *out_name, size_t out_cap) {
     const char *base = path;
     const char *p;
@@ -1548,47 +1550,16 @@ static int rcopy_interrupted(void) {
 
 static int run_rcopy_over_transport(
     olnk_transport_t tr,
-    const char *fxb_com_path,
     const char *const *file_paths,
     size_t file_count,
     bool verbose
 ) {
-    static uint8_t fxb_com_buf[16384U];
     static olnk_rcopy_sender_t sender;
     uint8_t chunk_buf[OLNK_FXB_MAX_CHUNK];
-    size_t fxb_len;
     olnk_status_t st;
     size_t k;
     double total_secs = 0.0;
     uint64_t total_bytes = 0U;
-
-    if (fxb_com_path != NULL) {
-        FILE *fxb_fp = fopen(fxb_com_path, "rb");
-        if (fxb_fp == NULL) {
-            if (errno == ENOENT) {
-                cli_error_code(CLI_EXIT_NOT_FOUND, "FXB.COM file not found: %s", fxb_com_path);
-            } else {
-                cli_error("cannot open FXB.COM file '%s': %s", fxb_com_path, strerror(errno));
-            }
-            return cli_fail();
-        }
-        fxb_len = fread(fxb_com_buf, 1U, sizeof(fxb_com_buf), fxb_fp);
-        fclose(fxb_fp);
-        if (fxb_len == 0U) {
-            cli_error("FXB.COM file '%s' is empty", fxb_com_path);
-            return 1;
-        }
-    } else {
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-        fxb_len = sizeof(g_fxb_embedded);
-        memcpy(fxb_com_buf, g_fxb_embedded, fxb_len);
-        fxb_com_path = "embedded FXB.COM";
-#else
-        (void)cli_usage_error("this opensvr build has no embedded FXB.COM");
-        cli_hint("use --rcopy <FXB.COM> <file1> [file2...]");
-        return (int)CLI_EXIT_USAGE;
-#endif
-    }
 
     g_abort_io_on_stop = 1;
     install_stop_handlers();
@@ -1599,10 +1570,10 @@ static int run_rcopy_over_transport(
     }
 
     if (verbose) {
-        cli_verbose("Step 1: sending the receiver program %s (%lu bytes) at 2400 baud...",
-                    fxb_com_path, (unsigned long)fxb_len);
+        cli_verbose("Step 1: sending the receiver program embedded FXB.COM (%lu bytes) at 2400 baud...",
+                    (unsigned long)sizeof(g_fxb_embedded));
     }
-    st = olnk_rcopy_phase1_bootstrap(&sender, fxb_com_buf, fxb_len);
+    st = olnk_rcopy_phase1_bootstrap(&sender, g_fxb_embedded, sizeof(g_fxb_embedded));
     if (st != OLNK_OK) {
         if (g_stop_requested) {
             return rcopy_interrupted();
@@ -1751,6 +1722,8 @@ static int run_rcopy_over_transport(
     }
     return 0;
 }
+
+#endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
 
 #if defined(_WIN32)
 
@@ -2047,12 +2020,12 @@ static int run_win32_server(
     return exit_code;
 }
 
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
 static int run_win32_rcopy(
     const char *port_path,
     const char *pipe_prefix,
     uint32_t pace_us,
     bool verbose,
-    const char *fxb_com_path,
     const char *const *file_paths,
     size_t file_count
 ) {
@@ -2080,10 +2053,11 @@ static int run_win32_rcopy(
     tr.set_baud = win32_hal_set_baud;
     tr.user_data = &hal;
 
-    rc = run_rcopy_over_transport(tr, fxb_com_path, file_paths, file_count, verbose);
+    rc = run_rcopy_over_transport(tr, file_paths, file_count, verbose);
     win32_close_hal(&hal);
     return rc;
 }
+#endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
 
 #else /* !defined(_WIN32) */
 
@@ -2455,12 +2429,12 @@ static int run_posix_server(
     return exit_code;
 }
 
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
 static int run_posix_rcopy(
     const char *port_path,
     const char *pipe_prefix,
     uint32_t pace_us,
     bool verbose,
-    const char *fxb_com_path,
     const char *const *file_paths,
     size_t file_count
 ) {
@@ -2491,43 +2465,17 @@ static int run_posix_rcopy(
     tr.set_baud = posix_hal_set_baud;
     tr.user_data = &hal;
 
-    rc = run_rcopy_over_transport(tr, fxb_com_path, file_paths, file_count, verbose);
+    rc = run_rcopy_over_transport(tr, file_paths, file_count, verbose);
     posix_close_hal(&hal);
     return rc;
 }
+#endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
 
 #endif /* !_WIN32 */
 
 /* =========================================================================
  * CLI Argument Parsing & Entrypoint
  * ========================================================================= */
-
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-/* True if `path` names FXB.COM (any directory, any case): an explicit
- * receiver passed as `--rcopy FXB.COM <files...>` to an embedded build. */
-static bool rcopy_is_fxb_path(const char *path) {
-    const char *base = path;
-    const char *want = "FXB.COM";
-    const char *p;
-    size_t i;
-
-    for (p = path; *p != '\0'; ++p) {
-        if ((*p == '/') || (*p == '\\')) {
-            base = p + 1;
-        }
-    }
-    for (i = 0U; want[i] != '\0'; ++i) {
-        char c = base[i];
-        if ((c >= 'a') && (c <= 'z')) {
-            c = (char)(c - 'a' + 'A');
-        }
-        if (c != want[i]) {
-            return false;
-        }
-    }
-    return base[i] == '\0';
-}
-#endif
 
 /* True for options that take a value (tells "missing value" from "unknown option"). */
 static bool option_needs_value(const char *arg) {
@@ -2562,7 +2510,6 @@ int main(int argc, char **argv) {
     uint8_t max_baud_idx = (uint8_t)OLNK_BAUD_115200;
     uint32_t pace_us = 0UL;
     uint32_t idle_timeout_ms = 60000UL;
-    const char *rcopy_fxb_path = NULL;
     bool rcopy_mode = false;
     const char *rcopy_files[32];
     size_t rcopy_file_count = 0U;
@@ -2669,16 +2616,6 @@ int main(int argc, char **argv) {
             idle_timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if ((strcmp(argv[i], "--rcopy") == 0) && ((i + 1) < argc)) {
             rcopy_mode = true;
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-            /* An explicit receiver (`--rcopy FXB.COM files...`) overrides the
-             * embedded copy, so the documented syntax keeps working. */
-            if (rcopy_is_fxb_path(argv[i + 1])) {
-                rcopy_fxb_path = argv[++i];
-            }
-#else
-            /* No embedded receiver: the first argument is always FXB.COM. */
-            rcopy_fxb_path = argv[++i];
-#endif
             while (((i + 1) < argc) && (argv[i + 1][0] != '-')) {
                 if (rcopy_file_count < (sizeof(rcopy_files) / sizeof(rcopy_files[0]))) {
                     rcopy_files[rcopy_file_count++] = argv[++i];
@@ -2707,6 +2644,7 @@ int main(int argc, char **argv) {
     }
 
     if (rcopy_mode) {
+#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
         int rc;
 #if defined(_WIN32)
         rc = run_win32_rcopy(
@@ -2714,7 +2652,6 @@ int main(int argc, char **argv) {
             pipe_prefix,
             pace_us,
             verbose,
-            rcopy_fxb_path,
             rcopy_files,
             rcopy_file_count
         );
@@ -2726,12 +2663,17 @@ int main(int argc, char **argv) {
             pipe_prefix,
             pace_us,
             verbose,
-            rcopy_fxb_path,
             rcopy_files,
             rcopy_file_count
         );
         mark_shutdown_done();
         return rc;
+#endif
+#else
+        (void)verbose;
+        (void)cli_usage_error("this opensvr build has no embedded FXB.COM");
+        cli_hint("rebuild with -DOPENLNK_FXB_COM=path/to/FXB.COM");
+        return (int)CLI_EXIT_USAGE;
 #endif
     }
 

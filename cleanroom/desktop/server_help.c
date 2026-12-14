@@ -18,11 +18,7 @@ void server_help_print_full(FILE *out) {
           "Usage:\n"
           "  opensvr --port <device> --dir <folder> [options]\n"
           "  opensvr --port <device> --image <file> [options]\n"
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
           "  opensvr --port <device> --rcopy <file>...\n"
-#else
-          "  opensvr --port <device> --rcopy <fxb.com> <file>...\n"
-#endif
           "  opensvr --version | --help\n"
           "\n"
           "Options:\n"
@@ -43,15 +39,8 @@ void server_help_print_full(FILE *out) {
           "                       (default 115200)\n"
           "  --idle-timeout <ms>  Drop back to 9600 bps after this much idle time\n"
           "                       (default 60000, 0 = never)\n"
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
           "  --rcopy <file>...    Copy files to a bare DOS PC. The receiver program\n"
           "                       (FXB.COM) is built in. See below.\n"
-#else
-          "  --rcopy <fxb.com> <file>...\n"
-          "                       Copy files to a bare DOS PC. This build has no\n"
-          "                       built-in receiver, so the first file must be\n"
-          "                       FXB.COM. See below.\n"
-#endif
           , out);
     fputs(CLI_COMMON_OPTIONS_HELP, out);
     fputs("  -h, --help           Show this help\n"
@@ -72,11 +61,7 @@ void server_help_print_full(FILE *out) {
           "  opensvr --port COM3 --dir C:\\dos_share --label MYSHARE\n"
           "  opensvr --port /dev/ttyUSB0 --image games.vhd --read-only\n"
           "  opensvr --port /dev/ttyUSB0 --drive C:~/dos_share --drive D:tools.img\n"
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
           "  opensvr --port /dev/ttyUSB0 --rcopy OPENLNK.SYS OPENLNK.EXE\n"
-#else
-          "  opensvr --port /dev/ttyUSB0 --rcopy FXB.COM OPENLNK.SYS OPENLNK.EXE\n"
-#endif
           "\n"
           "Advanced options (for developers and testing):\n"
           "  --pipe <prefix>      Use named pipes <prefix>.in/.out instead of a\n"

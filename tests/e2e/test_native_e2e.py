@@ -375,17 +375,10 @@ def test_posix_fat_write(opensvr: Path, openlnk: Path, tmp_path: Path) -> None:
 
 
 def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
-    """Test E: --rcopy E2E against Python Mock DOS Peer."""
+    """Test E: --rcopy E2E against Python Mock DOS Peer (or error if FXB.COM is not embedded)."""
     print("[Test E] --rcopy E2E against Mock DOS Peer...")
     rcopy_pipe = tmp_path / "rcopy_pipe"
-    # Named FXB.COM so builds with an embedded receiver treat it as the explicit override.
-    fake_fxb = tmp_path / "FXB.COM"
     rcopy_src = tmp_path / "RCOPYTST.TXT"
-
-    # 256-byte fake FXB.COM with NO 0x1A (Ctrl-Z) bytes
-    fake_fxb_bytes = bytes((0x90 if (i & 0xFF) == 0x1A else (i & 0xFF)) for i in range(256))
-    assert 0x1A not in fake_fxb_bytes
-    fake_fxb.write_bytes(fake_fxb_bytes)
 
     # > 2048 B sample payload to exercise multi-chunk FXB_DATA transfer
     rcopy_payload = (b"OpenLNK /RCOPY E2E payload line 0123456789ABCDEF!\r\n" * 64)
@@ -395,7 +388,7 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
     reconstructed_files: dict[str, bytes] = {}
 
     svr = subprocess.Popen(
-        [str(opensvr), "--pipe", str(rcopy_pipe), "--rcopy", str(fake_fxb), str(rcopy_src)],
+        [str(opensvr), "--pipe", str(rcopy_pipe), "--rcopy", str(rcopy_src)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -482,10 +475,8 @@ def test_posix_rcopy(opensvr: Path, tmp_path: Path) -> None:
             _write_all(b"\r\n")
 
             copied = _read_until(b"\x1A")
-            if copied[:-1] != fake_fxb_bytes:
-                raise AssertionError(
-                    f"FXB.COM stream mismatch: expected {len(fake_fxb_bytes)} B, got {len(copied) - 1} B"
-                )
+            if len(copied) <= 1:
+                raise AssertionError("FXB.COM stream was empty")
             _write_all(b"        1 file(s) copied\r\n\r\nC:\\>")
 
             # opensvr reads the upload back to verify it before starting it
@@ -688,14 +679,10 @@ def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
                 not re.fullmatch(rf"{prog} \d+\.\d+\.\d+( \([0-9a-f]+(-dirty)?\))?\n", res.stdout):
             raise AssertionError(f"{prog} --version: rc={res.returncode}\n{res.stdout!r}\n{res.stderr}")
 
-    # opensvr documents --rcopy without a mandatory FXB.COM argument (or says it is needed).
+    # opensvr documents --rcopy without a manual FXB.COM argument.
     res = run_cli([str(opensvr), "--help"])
-    if "(FXB.COM) is built in" in res.stdout:  # build with an embedded receiver
-        want = ("opensvr --port <device> --rcopy <file>...", "--rcopy OPENLNK.SYS OPENLNK.EXE")
-        unwanted = ("<fxb.com>", "--rcopy FXB.COM")
-    else:
-        want = ("opensvr --port <device> --rcopy <fxb.com> <file>...", "--rcopy FXB.COM OPENLNK.SYS")
-        unwanted = ("is built in",)
+    want = ("opensvr --port <device> --rcopy <file>...", "--rcopy OPENLNK.SYS OPENLNK.EXE")
+    unwanted = ("<fxb.com>", "--rcopy FXB.COM")
     for needle in want:
         if needle not in res.stdout:
             raise AssertionError(f"opensvr --help lacks '{needle}':\n{res.stdout}")
@@ -2466,12 +2453,10 @@ def test_rcopy_interrupt(opensvr: Path, tmp_path: Path) -> None:
     import signal
 
     master, slave = pty.openpty()
-    fxb = tmp_path / "k_FXB.COM"
-    fxb.write_bytes(bytes(200))
     data = tmp_path / "k_rcopy.bin"
     data.write_bytes(bytes(1000))
     svr = subprocess.Popen(
-        [str(opensvr), "--port", os.ttyname(slave), "--rcopy", str(fxb), str(data)],
+        [str(opensvr), "--port", os.ttyname(slave), "--rcopy", str(data)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=_default_stop_signals,
     )
     col = StderrCollector(svr)

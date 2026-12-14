@@ -62,7 +62,7 @@ The folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond th
 
 The `,P` in `MODE COM1:2400,N,8,1,P` matters: without it, DOS inserts junk bytes into the upload whenever the line is idle for a moment. `opensvr` types the receiver at 2400 bps; the receiver then fetches the files at 38400 bps. On slow PCs (8088/V30) `opensvr` automatically switches to a slower, byte-by-byte confirmed transfer. Ctrl-C aborts the copy (exit status `1`); the DOS PC may then need a reset.
 
-The release binaries have `FXB.COM` built in. If you built `opensvr` yourself, either pass the receiver as the first file (`--rcopy path/to/FXB.COM OPENLNK.SYS ...`; the help then shows `--rcopy <fxb.com> <file>...`) or embed it at build time with `-DOPENLNK_FXB_COM=path/to/FXB.COM`.
+The release binaries have `FXB.COM` built in. If you built `opensvr` yourself, embed it at build time with `-DOPENLNK_FXB_COM=path/to/FXB.COM` (otherwise `--rcopy` exits with an error).
 
 ## `openlnk`
 
