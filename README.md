@@ -6,7 +6,7 @@ MS-DOS 6.x shipped with `INTERLNK.EXE` and `INTERSVR.EXE`: connect two PCs with 
 
 - **Share a folder from your modern PC** as a drive letter on a DOS PC (`D:`, `E:`, ...).
 - **Read and write the drives of a DOS PC** from macOS, Linux or Windows.
-- **Mix and match freely:** every OpenLNK program works with the original Microsoft tools and with every other OpenLNK program.
+- **Any combination works:** every OpenLNK program works with the original Microsoft tools and with every other OpenLNK program.
 - **Only a 3-wire null-modem cable is needed**, at up to 115200 bps.
 - **Tested on real hardware:** real MS-DOS PCs, 86Box, and an ESP32 connected to an NEC V30 (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
@@ -236,7 +236,7 @@ DEVICE=C:\OPENLNK\OPENLNK.SYS /COM1 /BAUD:115200 /DRIVES:4
 
 **How it differs from the modern tools:**
 - It's a driver, not a program: the drives become real DOS drive letters, so `DIR`, `COPY`, `CHKDSK` and starting programs all work as usual.
-- **The server doesn't need to be running at boot.** If no server answers at boot, `OPENLNK.SYS` shows `[standby]`, reserves the drive letters anyway, and connects the first time you access one of them.
+- The server doesn't need to be running at boot. If no server answers at boot, `OPENLNK.SYS` shows `[standby]`, reserves the drive letters anyway, and connects the first time you access one of them.
 - It doesn't send keepalives in the background. If the connection drops after a long pause, the next drive access reconnects automatically (if you see "Not ready", press `R` for Retry).
 - It uses about 13.7 KiB of conventional memory.
 
@@ -272,7 +272,7 @@ OPENLNK /COM1 /GET TOOLS.ZIP            (download a file)
 OPENLNK /COM1 /GET TOOLS.ZIP C:\T.ZIP   (download under a different name)
 ```
 
-**How it differs from the modern `openlnk`:** it's deliberately minimal, only listing and downloading files in the **root folder** (8.3 filenames). It has no upload, no subfolders and no shell. For full access, use `OPENLNK.SYS`.
+**How it differs from the modern `openlnk`:** it's deliberately minimal, only listing and downloading files in the root folder (8.3 filenames). It has no upload, no subfolders and no shell. For full access, use `OPENLNK.SYS`.
 
 ### `FXB.COM` – bootstrap helper
 
