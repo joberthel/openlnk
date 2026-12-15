@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.4.0](https://github.com/joberthel/openlnk/compare/v0.3.2...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** calm default output with -q/-v and color only on terminals ([92c6283](https://github.com/joberthel/openlnk/commit/92c6283dd3cfb0b4920a36ea7fa815b07bda6201))
+* **cli:** consistent error messages and exit codes ([91811ad](https://github.com/joberthel/openlnk/commit/91811ad9c03a9984cd00463e2b6c3e4b766de8f1))
+* **client:** add FAT12/FAT16 put/mkdir/rm commands and ESP32 C11 bundle CI ([#9](https://github.com/joberthel/openlnk/issues/9)) ([21a8299](https://github.com/joberthel/openlnk/commit/21a8299bda1ab0a4b4920e6313891c2a9bbb150c))
+* **cli:** plain-language help, per-command help and short usage ([0fcfddd](https://github.com/joberthel/openlnk/commit/0fcfddd7f60627bf6621f8aa76836f9aa5521fa2))
+* **cli:** progress bar and transfer speed for get, put, dump and rcopy ([9bb118f](https://github.com/joberthel/openlnk/commit/9bb118ff6859c6105f624187fcb76b7c509976ab))
+* **dos:** add clean-room 16-bit DOS FXB.COM bootstrap receiver ([#11](https://github.com/joberthel/openlnk/issues/11)) ([5a80e63](https://github.com/joberthel/openlnk/commit/5a80e639c54bc9dca7c0cf150140c9d14d98edae))
+* **dos:** OPENSVR shares all local drives when none are given ([a6946b0](https://github.com/joberthel/openlnk/commit/a6946b09042221c4bb42459e6fab1d6d9b96f332))
+* **dos:** show percentage progress during OPENLNK /GET ([ae80238](https://github.com/joberthel/openlnk/commit/ae80238c7c94c4adc474ddb097e7c46732644f48))
+* **esp32:** integrate FXB RCOPY core and LPT printer callback ([#14](https://github.com/joberthel/openlnk/issues/14)) ([0e458b0](https://github.com/joberthel/openlnk/commit/0e458b0d160fcf575bafad72fa05808865fc225a))
+* **lpt:** implement LPT and BIOS printer redirection across libopenlnk and opensvr ([#10](https://github.com/joberthel/openlnk/issues/10)) ([a72cdc5](https://github.com/joberthel/openlnk/commit/a72cdc50d44b237fbb3b076237707dfc0a083847))
+* **openlnk:** copy whole folders with get -r and put -r ([9abb5e7](https://github.com/joberthel/openlnk/commit/9abb5e713b668f3739ad1e45b5ad5e527b26e359))
+* **openlnk:** drive letters in remote paths and cd in the shell ([234b629](https://github.com/joberthel/openlnk/commit/234b629f6dcdc4674fa149108c5c6d49f54e4778))
+* **openlnk:** readable ls and info output ([5db24e6](https://github.com/joberthel/openlnk/commit/5db24e6989e9b336225602f774b22d84552d2a97))
+* **openlnk:** scp-like get and put with overwrite protection ([e8479fc](https://github.com/joberthel/openlnk/commit/e8479fc03d5c3e13e0e3eedad5fa9afcbf76d7bd))
+* **opensvr:** clear start summary, session log and clean shutdown ([676cd54](https://github.com/joberthel/openlnk/commit/676cd54d0d2c7721e776d2499bbab39b3d54f8ce))
+* **opensvr:** embed FXB.COM so --rcopy needs no receiver argument ([bab2e59](https://github.com/joberthel/openlnk/commit/bab2e594015db6ed1def08b82b535f46a1581540))
+* **rcopy:** add /RCOPY FXB protocol core, host sender, and opensvr --rcopy ([#8](https://github.com/joberthel/openlnk/issues/8)) ([f6750a9](https://github.com/joberthel/openlnk/commit/f6750a96b2ca51886f6cbd787ab2b9805f342471))
+* **win32:** add native Windows serial and Virtual FAT16 support ([#7](https://github.com/joberthel/openlnk/issues/7)) ([8d36b53](https://github.com/joberthel/openlnk/commit/8d36b534c936bd33b73c13a5e56b48b32ed72043))
+* **win32:** enable opensvr --rcopy over Win32 COM ports ([#16](https://github.com/joberthel/openlnk/issues/16)) ([011eb55](https://github.com/joberthel/openlnk/commit/011eb55421232e511a11b53a882e9e4cbf611a68))
+
+
+### Bug Fixes
+
+* **ci:** green builds on gcc 15, MSVC and the DOS size check ([306e1eb](https://github.com/joberthel/openlnk/commit/306e1eb3c8561cadb17ed3aac4fa61983603a50a))
+* **ci:** handle non-embedded FXB.COM in E2E tests and MSVC C4310 ([6653900](https://github.com/joberthel/openlnk/commit/6653900230c5d3edf6148a1186e225a940edf169))
+* **dos:** never read sectors larger than 512 bytes into the VBR buffer ([f60a87b](https://github.com/joberthel/openlnk/commit/f60a87bdd0ec4c3506b8f329baab92c3a2af7cc7))
+* **dos:** read FAT root-directory volume label for DOS 3.x / ROM-DOS drives ([60c8844](https://github.com/joberthel/openlnk/commit/60c8844ec2d0b5329245a849b42141786f317b0e))
+* **dos:** skip VBR probe in ddisk_get_info during MAP_CONFIG ([5d589dc](https://github.com/joberthel/openlnk/commit/5d589dc47601a3916ebf3603afdcd22fbf0ac22c))
+* **esp32:** use -std=gnu11 in pio_build.py for ESP-IDF 5.x RISC-V headers ([56a828b](https://github.com/joberthel/openlnk/commit/56a828ba80fd4eb7088ee82bbaa0a5402bc8a708))
+* **openlnk:** fail get when the FAT chain ends early ([36c23fb](https://github.com/joberthel/openlnk/commit/36c23fb9a3d4a7ab15410bc5426c06598e7f8040))
+* **openlnk:** keep the old file until put has written the new one ([546dc30](https://github.com/joberthel/openlnk/commit/546dc30dce7ca1a97d3ab02da8707305529e660e))
+* **openlnk:** run all shell commands that arrive at once on a pipe ([afc170c](https://github.com/joberthel/openlnk/commit/afc170c542eb2f2aadd70656102c6bab0d243896))
+* **openlnk:** support remote drives with 128 to 4096 bytes per sector ([c9322d7](https://github.com/joberthel/openlnk/commit/c9322d7f6c27e30c67dba8de303d0a2e6c0d670a))
+* **opensvr:** hide host files of 4 GiB and more in --dir shares ([1bc8d1f](https://github.com/joberthel/openlnk/commit/1bc8d1f50885a8552643f5d86423bdfcfe92912c))
+* **opensvr:** keep host files below in-flight directories in --dir shares ([0f6f65f](https://github.com/joberthel/openlnk/commit/0f6f65fb5ede92c5aecc30924d015cb535a5d910))
+* **opensvr:** map DOS file names safely to host names in --dir shares ([d741d78](https://github.com/joberthel/openlnk/commit/d741d7812dcd8cecc5472bfa8fa2f386b5c22ff7))
+* **opensvr:** never write through host symlinks in --dir shares ([e83ad24](https://github.com/joberthel/openlnk/commit/e83ad24e8657e6122eaf9f4dcd0624d43baf8c67))
+* **opensvr:** require embedded FXB.COM for --rcopy ([fc00a36](https://github.com/joberthel/openlnk/commit/fc00a36dd67c0bf98e41da40a3593dcf4ca70898))
+* **opensvr:** show all files of large folders in --dir shares ([79abe73](https://github.com/joberthel/openlnk/commit/79abe73bb547e24f786987a81933c4b907aaf146))
+* **opensvr:** use the image's own sector size for --image drives ([ddbea30](https://github.com/joberthel/openlnk/commit/ddbea300e2808fae25b02afbf68875a29147580d))
+* **rcopy:** make /RCOPY work on real DOS hardware ([ee71d73](https://github.com/joberthel/openlnk/commit/ee71d7315f9d91797a68a6a1e24a190bd4b7bcae))
+* **rcopy:** resend identical payload when retrying short FXB frames ([1990dea](https://github.com/joberthel/openlnk/commit/1990dea4051e4bcd0c706c211122e74e1a81ce64))
+* **server:** abort multi-frame reads when a later chunk fails ([d3bf63d](https://github.com/joberthel/openlnk/commit/d3bf63d72f4a7f6ba81346dbdfbb7bf31e66b265))
+* **server:** only write the sectors announced in the write header ([b823769](https://github.com/joberthel/openlnk/commit/b8237699dcf0d27f3b0c6ab6e5cab3254783adb0))
+* **server:** write sectors larger than 512 bytes instead of dropping them ([33572ee](https://github.com/joberthel/openlnk/commit/33572ee0dfd44d98d6d33a15afe7427fd5b26a1c))
+
+
+### Performance Improvements
+
+* **dos,client:** optimize DOS HAL polling, disk probing, CRC-16, and burst defaults ([d66e11c](https://github.com/joberthel/openlnk/commit/d66e11cb21383b19dbdd5d30089fffc0d8145a15))
+* **opensvr:** update changed clusters in place in --dir shares ([8a9b062](https://github.com/joberthel/openlnk/commit/8a9b062d0ce03c245faca85c1e2a80c886b34b17))
+
 ## [0.3.2](https://github.com/joberthel/openlnk/compare/v0.3.1...v0.3.2) (2026-11-27)
 
 
