@@ -511,6 +511,14 @@ class TestReleaseMetadataAndDosVerifier(unittest.TestCase):
             self.assertNotIn("Current-build", txt, f"Unpinned Current-build in {label}")
 
         self.assertNotIn("path: /opt/watcom", ci)
+        # runner.* context is invalid in job-level env: blocks in GitHub Actions
+        for label, txt in (("ci.yml", ci), ("release.yml", rel)):
+            for m in re.finditer(r"^    env:\n((?:      .*\n)+)", txt, re.M):
+                self.assertNotIn(
+                    "${{ runner.",
+                    m.group(1),
+                    f"Invalid runner.* context in job-level env block in {label}",
+                )
         self.assertIn(f"OWP_URL: {owp_url}", ci)
         self.assertIn(f"OWP_SHA256: {owp_sha}", ci)
         rel_dos_m = re.search(r"^  build-dos16:\n(.*?)(?=^  \S|\Z)", rel, re.M | re.S)

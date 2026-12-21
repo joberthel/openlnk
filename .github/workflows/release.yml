@@ -67,8 +67,6 @@ jobs:
     env:
       WATCOM_RELEASE: 2026-12-05-Build
       WATCOM_SHA256: 04dad87fb4193e697cdfb6ad3a32c92c8ea58ae1e4aa2dddddfedd52b25753d5
-      WATCOM: ${{ runner.temp }}/watcom
-      INCLUDE: ${{ runner.temp }}/watcom/h
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +77,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install Open Watcom v2 (${{ env.WATCOM_RELEASE }})
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
         run: |
           TMP_ARCHIVE="$(mktemp)"
           trap 'rm -f "$TMP_ARCHIVE"' EXIT
@@ -91,6 +91,8 @@ jobs:
 
       - name: Cross-compile & verify 16-bit DOS binaries
         env:
+          WATCOM: ${{ runner.temp }}/watcom
+          INCLUDE: ${{ runner.temp }}/watcom/h
           RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
         run: |
           export PATH="$WATCOM/binl64:$PATH"
