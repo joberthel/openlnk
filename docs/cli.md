@@ -60,6 +60,8 @@ The folder becomes a virtual FAT16 drive of up to about 500 MiB. Files beyond th
 
 ### `--rcopy`
 
+Needs a full 7-wire null-modem cable (`RTS`/`CTS` and `DTR`/`DSR`/`DCD` connected), like `INTERSVR /RCOPY`. `CTTY COM1` on the DOS PC waits for the handshake lines, so with a 3-wire cable it hangs. See [README](../README.md#connecting-the-cable).
+
 The `,P` in `MODE COM1:2400,N,8,1,P` matters: without it, DOS inserts junk bytes into the upload whenever the line is idle for a moment. `opensvr` types the receiver at 2400 bps; the receiver then fetches the files at 38400 bps. On slow PCs (8088/V30) `opensvr` automatically switches to a slower, byte-by-byte confirmed transfer. Ctrl-C aborts the copy (exit status `1`); the DOS PC may then need a reset.
 
 The release binaries have `FXB.COM` built in. If you built `opensvr` yourself, embed it at build time with `-DOPENLNK_FXB_COM=path/to/FXB.COM` (otherwise `--rcopy` exits with an error).

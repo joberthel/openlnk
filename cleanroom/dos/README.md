@@ -220,13 +220,29 @@ Bootstraps a bare MS-DOS PC that has no OpenLNK binaries installed yet over a 3-
 | `19200` / `38400` | `6` / `3` | Fast 8088/V20/286 with 16450/16550A |
 | `57600` / `115200` | `2` / `1` | 286/386/486/Pentium with `16550A` FIFO (verified @ `115200` bps) |
 
-### 3-Wire Null-Modem Pinout (No RTS/CTS Needed)
+### 3-Wire Null-Modem Pinout (normal operation, no RTS/CTS needed)
 
 | Signal | PC DB9 (Male) | PC DB25 (Male) | Connects To (Remote DB9) | Connects To (Remote DB25) |
 | :--- | :---: | :---: | :---: | :---: |
 | **TXD** (Transmit) | Pin 3 | Pin 2 | Pin 2 (RXD) | Pin 3 (RXD) |
 | **RXD** (Receive) | Pin 2 | Pin 3 | Pin 3 (TXD) | Pin 2 (TXD) |
 | **GND** (Ground) | Pin 5 | Pin 7 | Pin 5 (GND) | Pin 7 (GND) |
+
+### 7-Wire Null-Modem Pinout (required for `opensvr --rcopy` / `INTERSVR /RCOPY`)
+
+`CTTY COM1` goes through the DOS/BIOS serial routines (`INT 14h`), which wait for `CTS` and `DSR` — with only 3 wires, `/RCOPY` hangs.
+
+| Signal | PC DB9 (Male) | PC DB25 (Male) | Connects To (Remote DB9) | Connects To (Remote DB25) |
+| :--- | :---: | :---: | :---: | :---: |
+| **TXD** (Transmit) | Pin 3 | Pin 2 | Pin 2 (RXD) | Pin 3 (RXD) |
+| **RXD** (Receive) | Pin 2 | Pin 3 | Pin 3 (TXD) | Pin 2 (TXD) |
+| **GND** (Ground) | Pin 5 | Pin 7 | Pin 5 (GND) | Pin 7 (GND) |
+| **RTS** | Pin 7 | Pin 4 | Pin 8 (CTS) | Pin 5 (CTS) |
+| **CTS** | Pin 8 | Pin 5 | Pin 7 (RTS) | Pin 4 (RTS) |
+| **DTR** | Pin 4 | Pin 20 | Pin 6 (DSR) + Pin 1 (DCD) | Pin 6 (DSR) + Pin 8 (DCD) |
+| **DSR + DCD** | Pin 6 + Pin 1 | Pin 6 + Pin 8 | Pin 4 (DTR) | Pin 20 (DTR) |
+
+If you only have a 3-wire cable, you can loop the handshake lines back on the DOS PC's connector instead: DB9 `7↔8` and `4↔6↔1`; DB25 `4↔5` and `20↔6↔8`.
 
 ---
 

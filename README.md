@@ -7,7 +7,7 @@ MS-DOS 6.x shipped with `INTERLNK.EXE` and `INTERSVR.EXE`: connect two PCs with 
 - **Share a folder from your modern PC** as a drive letter on a DOS PC (`D:`, `E:`, ...).
 - **Read and write the drives of a DOS PC** from macOS, Linux or Windows.
 - **Any combination works:** every OpenLNK program works with the original Microsoft tools and with every other OpenLNK program.
-- **Only a 3-wire null-modem cable is needed**, at up to 115200 bps.
+- **Only a 3-wire null-modem cable is needed**, at up to 115200 bps (`--rcopy` is the exception: it needs a full 7-wire null-modem cable, see [Connecting the cable](#connecting-the-cable)).
 - **Tested on real hardware:** real MS-DOS PCs, 86Box, and an ESP32 connected to an NEC V30 (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
 | Program | Runs on | Replaces | What it does |
@@ -76,6 +76,7 @@ The results end up in `cleanroom/dos/build/`. For a local Open Watcom installati
 ## Connecting the cable
 
 - Use a **null-modem cable** (crossover cable), not a straight-through modem cable. Three wires are enough: TXD↔RXD, RXD↔TXD, GND↔GND.
+- **Exception: `--rcopy`** (and Microsoft's `INTERSVR /RCOPY`) needs a full **7-wire** null-modem cable with the handshake lines (`RTS↔CTS`, `DTR↔DSR+DCD`). The DOS PC receives through `CTTY COM1`, and the DOS/BIOS serial routines wait for `CTS` and `DSR`, so with only 3 wires it hangs. Ready-made null-modem cables are usually wired this way. On a 3-wire cable you can bridge the lines on the DOS PC's connector instead (DB9: `7↔8` and `4↔6↔1`; DB25: `4↔5` and `20↔6↔8`). Everything else in OpenLNK, and the original `INTERLNK`/`INTERSVR` without `/RCOPY`, works with 3 wires.
 - On a modern PC, any USB-to-RS232 adapter works (e.g. PL2303 or FTDI). The port is `/dev/cu.usbserial-*` on macOS, `/dev/ttyUSB0` on Linux, and `COM3` (or similar) on Windows.
 - Both sides connect at 9600 bps and then automatically switch up to the fastest speed that works reliably (up to 115200 bps).
 - Old PCs without a 16550A UART (e.g. 8088/XT) can lose data at high speeds. Limit the speed with `--baud 9600` (modern) or `/BAUD:9600` (DOS).
@@ -157,7 +158,7 @@ opensvr --port /dev/ttyUSB0 --dir ~/dos_share --lpt1 printout.txt
 
 ### Copy OpenLNK onto a bare DOS PC (`--rcopy`)
 
-Works like `INTERSVR /RCOPY`: copies files onto a DOS PC that has nothing installed yet, using only the serial cable.
+Works like `INTERSVR /RCOPY`: copies files onto a DOS PC that has nothing installed yet, using only the serial cable. Needs a 7-wire null-modem cable (see [Connecting the cable](#connecting-the-cable)).
 
 1. On the DOS PC, redirect the console to the serial port (keep the `,P`):
    ```bat

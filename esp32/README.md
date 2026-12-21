@@ -40,6 +40,8 @@ Related docs: [Root README](../README.md) · [MS-DOS 16-Bit Guide](../cleanroom/
 
 OpenLNK uses standard **3-wire null-modem wiring (TX, RX, GND)** — hardware RTS/CTS is **not required** because the protocol handles pacing in-band (`local_requires_echo = true`).
 
+> **No `/RCOPY`:** the ESP32 library doesn't implement the `INTERSVR /RCOPY` bootstrap, so 3 wires are enough for everything it does. To copy the DOS programs onto a bare PC, use the desktop `opensvr --rcopy` with a 7-wire null-modem cable.
+
 ```text
 +-------------------+         +------------------+         +-------------------------+
 |       ESP32       |  3.3V   |   MAX3232 Board  |  RS-232 |   Vintage PC COM1       |
