@@ -402,7 +402,7 @@ jobs:
     name: ESP32 Embedded (ESP-IDF 5.3.2 / ${{ matrix.target }})
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a56b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
+      image: espressif/idf:v5.3.2@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
     defaults:
       run:
         shell: bash
