@@ -1,0 +1,27 @@
+# tools/docker/Dockerfile.watcom-owp
+# openwatcom.org portable v2 (2.0beta1 LA, Perforce change 39037) 16-bit Real-Mode DOS container.
+# Ships static 32-bit x86 Linux binaries in binl/ (no binl64/).
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    make \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG OWP_URL=http://openwatcom.org/ftp/source/ow_portable_v2_stable.zip
+ARG OWP_SHA256=46b7ed4298a76af7cf9206ae0842a043979c24515d0a8f805a1d1b5b24c3a0f3
+
+ENV WATCOM=/opt/watcom
+ENV PATH="${WATCOM}/binl:${PATH}"
+ENV INCLUDE="${WATCOM}/h"
+
+RUN mkdir -p "${WATCOM}" \
+    && curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-time 120 "${OWP_URL}" -o /tmp/ow_portable_v2_stable.zip \
+    && echo "${OWP_SHA256}  /tmp/ow_portable_v2_stable.zip" | sha256sum -c - \
+    && unzip -q /tmp/ow_portable_v2_stable.zip -d "${WATCOM}" \
+    && rm -f /tmp/ow_portable_v2_stable.zip
+
+WORKDIR /workspace
+CMD ["make", "-C", "cleanroom/dos", "-f", "Makefile.watcom"]

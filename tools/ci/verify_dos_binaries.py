@@ -30,8 +30,8 @@ SYS_MAX_RESIDENT_BYTES = 14848
 FXB_COM_MAX_BYTES = 2048
 
 
-def verify_dos_binaries(build_dir: Path) -> list[str]:
-    """Verify all three 16-bit DOS targets in build_dir and return summary lines."""
+def verify_dos_binaries(build_dir: Path, *, check_size_budget: bool = True) -> list[str]:
+    """Verify all four 16-bit DOS targets in build_dir and return summary lines."""
     summary: list[str] = []
 
     for bin_name, map_name, max_disk in EXE_BUDGETS:
@@ -48,12 +48,15 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
 
         if data[:2] != b"MZ":
             raise AssertionError(f"Expected DOS MZ header in {bin_path}, got {data[:2]!r}")
-        if sz > max_disk:
+        if check_size_budget and sz > max_disk:
             raise AssertionError(f"{bin_path} ({sz} B) exceeds size budget ({max_disk} B)")
         if "clibs.lib" in map_txt.lower():
             raise AssertionError(f"Unexpected clibs.lib link in {map_path}")
 
-        summary.append(f"Verified Zero-CRT DOS MZ: {bin_name} ({sz} B <= {max_disk} B)")
+        if check_size_budget:
+            summary.append(f"Verified Zero-CRT DOS MZ: {bin_name} ({sz} B <= {max_disk} B)")
+        else:
+            summary.append(f"Verified Zero-CRT DOS MZ: {bin_name} ({sz} B, size budget skipped)")
 
     sys_path = build_dir / "OPENLNK.SYS"
     sys_map_path = build_dir / "OPENLNK.MAP"
@@ -89,15 +92,23 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
         raise AssertionError(
             f"OPENLNK.SYS disk ({len(sys_data)} B) != _sys_init_end ({init_end} B)"
         )
-    if len(sys_data) > SYS_MAX_DISK_BYTES:
+    if check_size_budget and len(sys_data) > SYS_MAX_DISK_BYTES:
         raise AssertionError(
             f"OPENLNK.SYS disk ({len(sys_data)} B) exceeds {SYS_MAX_DISK_BYTES} B budget"
         )
-    if res_end > SYS_MAX_RESIDENT_BYTES or res_end >= 65535:
+    if init_end >= 65535:
+        raise AssertionError(
+            f"OPENLNK.SYS image ({init_end} B) exceeds 64 KiB single-segment limit"
+        )
+    if check_size_budget and res_end > SYS_MAX_RESIDENT_BYTES:
         raise AssertionError(
             f"OPENLNK.SYS resident RAM ({res_end} B) exceeds {SYS_MAX_RESIDENT_BYTES} B budget"
         )
 
+    if len(sys_data) < 18:
+        raise AssertionError(
+            f"OPENLNK.SYS too small for 18-byte device header ({len(sys_data)} B)"
+        )
     nxt, attr, strat, intr, _units = struct.unpack_from("<IHHHB", sys_data, 0)
     sig = sys_data[11:18]
     if nxt != 0xFFFFFFFF:
@@ -112,9 +123,13 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
         raise AssertionError(f"Invalid driver signature {sig!r}")
 
     discarded = init_end - res_end
+    if check_size_budget:
+        res_summary = f"resident_max={res_end} B ({res_end / 1024:.2f} KiB <= {SYS_MAX_RESIDENT_BYTES} B)"
+    else:
+        res_summary = f"resident_max={res_end} B ({res_end / 1024:.2f} KiB, size budget skipped)"
     summary.append(
         f"Verified OPENLNK.SYS: disk={len(sys_data)} B (== _sys_init_end), "
-        f"resident_max={res_end} B ({res_end / 1024:.2f} KiB <= {SYS_MAX_RESIDENT_BYTES} B), "
+        f"{res_summary}, "
         f"discarded_init={discarded} B, attr=0x{attr:04X}, "
         f"strat=0x{strat:04X}, intr=0x{intr:04X}, sig={sig!r}"
     )
@@ -125,7 +140,7 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
         fxb_sz = len(fxb_data)
         if fxb_sz == 0:
             raise AssertionError(f"FXB.COM is empty: {fxb_path}")
-        if fxb_sz > FXB_COM_MAX_BYTES:
+        if check_size_budget and fxb_sz > FXB_COM_MAX_BYTES:
             raise AssertionError(
                 f"{fxb_path} ({fxb_sz} B) exceeds size budget ({FXB_COM_MAX_BYTES} B)"
             )
@@ -137,9 +152,14 @@ def verify_dos_binaries(build_dir: Path) -> list[str]:
                     f"{fxb_path} contains forbidden 0x{bad:02X} ({name}) byte(s) at offset(s): "
                     + ", ".join(offsets[:8])
                 )
-        summary.append(
-            f"Verified FXB.COM: {fxb_sz} B <= {FXB_COM_MAX_BYTES} B, zero 0x1A/0x0D bytes"
-        )
+        if check_size_budget:
+            summary.append(
+                f"Verified FXB.COM: {fxb_sz} B <= {FXB_COM_MAX_BYTES} B, zero 0x1A/0x0D bytes"
+            )
+        else:
+            summary.append(
+                f"Verified FXB.COM: {fxb_sz} B (size budget skipped), zero 0x1A/0x0D bytes"
+            )
 
     return summary
 
@@ -152,10 +172,15 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("cleanroom/dos/build"),
         help="Directory containing OPENSVR.EXE, OPENLNK.EXE, OPENLNK.SYS, and *.MAP files",
     )
+    parser.add_argument(
+        "--no-size-budget",
+        action="store_true",
+        help="Skip size budget checks and run structural checks only",
+    )
     args = parser.parse_args(argv)
 
     try:
-        for line in verify_dos_binaries(args.build_dir):
+        for line in verify_dos_binaries(args.build_dir, check_size_budget=not args.no_size_budget):
             print(line)
     except AssertionError as exc:
         print(f"DOS BINARY VERIFICATION FAILED: {exc}", file=sys.stderr)

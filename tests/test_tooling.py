@@ -26,6 +26,7 @@ from analysis import setup_ghidra
 from analysis.verifiers import verify_crc
 from tools.bench import run_dos_ram_benchmark as ram_bench
 from tools.ci import check_cleanroom_isolation as isolation
+from tools.ci import run_dos_unit_tests
 from tools.ci import verify_dos_binaries
 from tools.sniffer import serial_mitm
 
@@ -328,6 +329,199 @@ class TestReleaseMetadataAndDosVerifier(unittest.TestCase):
             (bdir / "FXB.COM").write_bytes(b"\x90" * 2049)
             with self.assertRaisesRegex(AssertionError, "exceeds size budget"):
                 verify_dos_binaries.verify_dos_binaries(bdir)
+
+    def test_verify_dos_binaries_no_size_budget_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            # Oversized OPENSVR.EXE (matches openwatcom.org 17,706 B case)
+            (bdir / "OPENSVR.EXE").write_bytes(b"MZ" + b"\x00" * 17704)
+            (bdir / "OPENSVR.MAP").write_text("Open Watcom Linker\n", encoding="utf-8")
+            (bdir / "OPENLNK.EXE").write_bytes(b"MZ" + b"\x00" * 1022)
+            (bdir / "OPENLNKX.MAP").write_text("Open Watcom Linker\n", encoding="utf-8")
+
+            # Oversized OPENLNK.SYS (disk > 16896, resident > 14848, still < 65535)
+            sys_hdr = struct.pack("<IHHHB", 0xFFFFFFFF, 0x2842, 0x0012, 0x001D, 0) + b"OPENLNK"
+            (bdir / "OPENLNK.SYS").write_bytes(sys_hdr + b"\x00" * (0x4400 - len(sys_hdr)))
+            (bdir / "OPENLNK.MAP").write_text(
+                "Open Watcom Linker\n"
+                "0100  _sys_bss_start\n"
+                "4000  _sys_resident_end\n"
+                "4400  _sys_init_end\n",
+                encoding="utf-8",
+            )
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 2049)
+
+            with self.assertRaisesRegex(AssertionError, "exceeds size budget"):
+                verify_dos_binaries.verify_dos_binaries(bdir)
+
+            lines = verify_dos_binaries.verify_dos_binaries(bdir, check_size_budget=False)
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(all("size budget skipped" in ln for ln in lines))
+            self.assertEqual(
+                verify_dos_binaries.main(["--build-dir", str(bdir), "--no-size-budget"]),
+                0,
+            )
+
+            # Structural checks must remain enforced with --no-size-budget
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 10 + b"\x0d" + b"\x90" * 10)
+            with self.assertRaisesRegex(AssertionError, "0x0D"):
+                verify_dos_binaries.verify_dos_binaries(bdir, check_size_budget=False)
+            (bdir / "FXB.COM").write_bytes(b"\x90" * 2049)
+
+            (bdir / "OPENLNK.SYS").write_bytes(sys_hdr + b"\x00" * (0x10100 - len(sys_hdr)))
+            (bdir / "OPENLNK.MAP").write_text(
+                "Open Watcom Linker\n"
+                "0100  _sys_bss_start\n"
+                "FA00  _sys_resident_end\n"
+                "10100  _sys_init_end\n",
+                encoding="utf-8",
+            )
+            # res_end < 65535 < init_end must still fail single-segment limit check
+            with self.assertRaisesRegex(AssertionError, "64 KiB single-segment limit"):
+                verify_dos_binaries.verify_dos_binaries(bdir, check_size_budget=False)
+
+            # clibs.lib linkage must still fail under --no-size-budget
+            (bdir / "OPENLNK.SYS").write_bytes(sys_hdr + b"\x00" * (0x4400 - len(sys_hdr)))
+            (bdir / "OPENLNK.MAP").write_text(
+                "Open Watcom Linker\n"
+                "0100  _sys_bss_start\n"
+                "4000  _sys_resident_end\n"
+                "4400  _sys_init_end\n",
+                encoding="utf-8",
+            )
+            (bdir / "OPENSVR.MAP").write_text("clibs.lib(cstart)\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "clibs.lib"):
+                verify_dos_binaries.verify_dos_binaries(bdir, check_size_budget=False)
+            (bdir / "OPENSVR.MAP").write_text("Open Watcom Linker\n", encoding="utf-8")
+
+            # Truncated OPENLNK.SYS (< 18 B) must raise AssertionError, not struct.error
+            (bdir / "OPENLNK.SYS").write_bytes(b"\xFF" * 10)
+            (bdir / "OPENLNK.MAP").write_text(
+                "Open Watcom Linker\n"
+                "0002  _sys_bss_start\n"
+                "0008  _sys_resident_end\n"
+                "000A  _sys_init_end\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "18-byte device header"):
+                verify_dos_binaries.verify_dos_binaries(bdir, check_size_budget=False)
+
+    def test_run_dos_unit_tests_helpers(self) -> None:
+        from unittest import mock
+
+        src = (REPO_ROOT / "cleanroom/tests/test_libopenlnk.c").read_text(encoding="utf-8")
+        names = run_dos_unit_tests.extract_test_names(src)
+        self.assertGreaterEqual(len(names), 19)
+        defined = set(re.findall(r"^static\s+void\s+(test_[a-zA-Z0-9_]+)\s*\(\s*void\s*\)", src, re.M))
+        self.assertEqual(set(names), defined)
+
+        single = run_dos_unit_tests.build_single_test_source(src, "test_crc16_genibus_and_residue")
+        self.assertIn("static void test_crc16_genibus_and_residue(void)", single)
+        self.assertNotIn("static void test_lpt_printer_redirection(void)", single)
+        self.assertNotIn("fprintf(stderr,", single)
+        self.assertIn("fprintf(stdout,", single)
+        self.assertIn('printf("DOS_TEST test_crc16_genibus_and_residue failures=%d\\n", g_failures);', single)
+
+        # Commented-out test definitions and calls must be ignored
+        synthetic = (
+            "/* static void test_commented_out(void) { } */\n"
+            "static void test_real(void) { }\n"
+            "int main(void) {\n"
+            "    // test_commented_out();\n"
+            "    test_real();\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        self.assertEqual(run_dos_unit_tests.extract_test_names(synthetic), ["test_real"])
+        built = run_dos_unit_tests.build_single_test_source(synthetic, "test_real")
+        self.assertIn("static void test_real(void)", built)
+
+        self.assertEqual(
+            run_dos_unit_tests.parse_test_output(
+                "test_foo", "banner\r\nDOS_TEST test_foo failures=0\r\n"
+            ),
+            0,
+        )
+        self.assertEqual(
+            run_dos_unit_tests.parse_test_output(
+                "test_foo", "FAIL line\nDOS_TEST test_foo failures=3\n"
+            ),
+            3,
+        )
+        with self.assertRaises(AssertionError):
+            run_dos_unit_tests.parse_test_output("test_foo", "incomplete output\n")
+
+        # run_in_dosbox: stale output removal, case-insensitive lookup, TimeoutExpired, FileNotFoundError
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            (wdir / "T01.TXT").write_text("DOS_TEST test_one failures=0\n", encoding="ascii")
+
+            def _fake_run_noop(cmd, **kwargs):
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(run_dos_unit_tests.subprocess, "run", side_effect=_fake_run_noop):
+                self.assertEqual(run_dos_unit_tests.run_in_dosbox(wdir, ["test_one"]), 1)
+
+            def _fake_run_lower(cmd, **kwargs):
+                self.assertIn(f'mount c "{wdir.resolve()}"', cmd)
+                self.assertNotIn("DISPLAY", kwargs["env"])
+                (wdir / "t01.txt").write_text("DOS_TEST test_one failures=0\r\n", encoding="ascii")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(run_dos_unit_tests.subprocess, "run", side_effect=_fake_run_lower):
+                self.assertEqual(run_dos_unit_tests.run_in_dosbox(wdir, ["test_one"]), 0)
+
+            with mock.patch.object(
+                run_dos_unit_tests.subprocess,
+                "run",
+                side_effect=run_dos_unit_tests.subprocess.TimeoutExpired(cmd="dosbox-x", timeout=1),
+            ):
+                self.assertEqual(run_dos_unit_tests.run_in_dosbox(wdir, ["test_one"], timeout=1), 1)
+
+            with mock.patch.object(
+                run_dos_unit_tests.subprocess, "run", side_effect=FileNotFoundError("dosbox-x")
+            ):
+                self.assertEqual(run_dos_unit_tests.run_in_dosbox(wdir, ["test_one"]), 1)
+
+    def test_watcom_toolchain_pins_are_synchronized(self) -> None:
+        ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        rel = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        df_fork = (REPO_ROOT / "tools/docker/Dockerfile.watcom").read_text(encoding="utf-8")
+        df_owp = (REPO_ROOT / "tools/docker/Dockerfile.watcom-owp").read_text(encoding="utf-8")
+        compat = (REPO_ROOT / "COMPATIBILITY.md").read_text(encoding="utf-8")
+
+        fork_rel_m = re.search(r"WATCOM_RELEASE[=:]\s*(\S+)", df_fork)
+        fork_sha_m = re.search(r"WATCOM_SHA256[=:]\s*([0-9a-f]{64})", df_fork)
+        owp_url_m = re.search(r"OWP_URL[=:]\s*(\S+)", df_owp)
+        owp_sha_m = re.search(r"OWP_SHA256[=:]\s*([0-9a-f]{64})", df_owp)
+        self.assertIsNotNone(fork_rel_m)
+        self.assertIsNotNone(fork_sha_m)
+        self.assertIsNotNone(owp_url_m)
+        self.assertIsNotNone(owp_sha_m)
+        fork_rel = fork_rel_m.group(1)
+        fork_sha = fork_sha_m.group(1)
+        owp_url = owp_url_m.group(1)
+        owp_sha = owp_sha_m.group(1)
+
+        self.assertNotIn("Current-build", df_fork)
+        self.assertIn(fork_rel, compat)
+        for label, txt in (("ci.yml", ci), ("release.yml", rel)):
+            self.assertIn(f"WATCOM_RELEASE: {fork_rel}", txt, f"Mismatch in {label}")
+            self.assertIn(f"WATCOM_SHA256: {fork_sha}", txt, f"Mismatch in {label}")
+            self.assertNotIn("Current-build", txt, f"Unpinned Current-build in {label}")
+
+        self.assertNotIn("path: /opt/watcom", ci)
+        self.assertIn(f"OWP_URL: {owp_url}", ci)
+        self.assertIn(f"OWP_SHA256: {owp_sha}", ci)
+        rel_dos_m = re.search(r"^  build-dos16:\n(.*?)(?=^  \S|\Z)", rel, re.M | re.S)
+        self.assertIsNotNone(rel_dos_m)
+        self.assertNotIn("actions/cache", rel_dos_m.group(1))
+        owp_job_m = re.search(r"^  dos-16bit-watcom-owp:\n(.*?)(?=^  \S|\Z)", ci, re.M | re.S)
+        self.assertIsNotNone(owp_job_m)
+        self.assertIn("continue-on-error: true", owp_job_m.group(1))
+        gate_m = re.search(r"^  ci-gate:\n(.*?)(?=^  \S|\Z)", ci, re.M | re.S)
+        self.assertIsNotNone(gate_m)
+        self.assertNotIn("dos-16bit-watcom-owp", gate_m.group(1))
 
     def test_esp32_arduino_platformio_bundle_builder(self) -> None:
         import zipfile
