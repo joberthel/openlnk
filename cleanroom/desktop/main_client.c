@@ -969,9 +969,12 @@ static bool remote_fat_set_cluster(
     uint8_t buf[CLI_MAX_BPS * 2U];
     uint32_t fat_byte_off;
     uint32_t sec_off;
+    uint32_t sec_lba;
     uint32_t off_in_sec;
     uint16_t need_secs;
+    uint16_t i;
     uint8_t fat_idx;
+    bool cache_hit;
     olnk_sector_io_resp_t ior;
 
     if ((cluster < 2U) || ((uint32_t)cluster > vol->max_cluster)) {
@@ -982,16 +985,23 @@ static bool remote_fat_set_cluster(
                        ? (((uint32_t)cluster * 3UL) / 2UL)
                        : ((uint32_t)cluster * 2UL);
     sec_off = fat_byte_off / (uint32_t)vol->bps;
+    sec_lba = vol->fat_start_lba + sec_off;
     off_in_sec = fat_byte_off % (uint32_t)vol->bps;
     need_secs = ((off_in_sec + 1UL) >= (uint32_t)vol->bps) ? 2U : 1U;
     if ((sec_off + (uint32_t)need_secs) > (uint32_t)vol->bpb.sectors_per_fat) {
         need_secs = 1U;
     }
 
-    if (sector_io_bad(olnk_client_read_sectors(
-             cli, vol->unit, vol->bpb.media_descriptor,
-             vol->fat_start_lba + sec_off, need_secs, vol->bps,
-             buf, (uint32_t)sizeof(buf), &ior), &ior, "reading from the drive")) {
+    cache_hit = (vol->fat_cache_secs != 0U) &&
+                (sec_lba >= vol->fat_cache_lba) &&
+                ((sec_lba + (uint32_t)need_secs) <= (vol->fat_cache_lba + (uint32_t)vol->fat_cache_secs));
+    if (cache_hit) {
+        size_t cidx = (size_t)((sec_lba - vol->fat_cache_lba) * (uint32_t)vol->bps);
+        memcpy(buf, &vol->fat_cache[cidx], (size_t)need_secs * (size_t)vol->bps);
+    } else if (sector_io_bad(olnk_client_read_sectors(
+                    cli, vol->unit, vol->bpb.media_descriptor,
+                    sec_lba, need_secs, vol->bps,
+                    buf, (uint32_t)sizeof(buf), &ior), &ior, "reading from the drive")) {
         return false;
     }
 
@@ -1014,11 +1024,227 @@ static bool remote_fat_set_cluster(
         if (sector_io_bad(olnk_client_write_sectors_checked(
                  cli, vol->unit, vol->bpb.media_descriptor,
                  target_lba, need_secs, vol->bps, buf, (uint32_t)sizeof(buf), false, &ior), &ior, "writing to the drive")) {
+            vol->fat_cache_secs = 0U;
             return false;
         }
     }
 
-    vol->fat_cache_secs = 0U;
+    /* Keep any overlapping sectors in the FAT cache up to date. */
+    if (vol->fat_cache_secs != 0U) {
+        for (i = 0U; i < need_secs; ++i) {
+            uint32_t lba = sec_lba + (uint32_t)i;
+            if ((lba >= vol->fat_cache_lba) &&
+                (lba < (vol->fat_cache_lba + (uint32_t)vol->fat_cache_secs))) {
+                size_t cidx = (size_t)((lba - vol->fat_cache_lba) * (uint32_t)vol->bps);
+                memcpy(&vol->fat_cache[cidx], &buf[(size_t)i * (size_t)vol->bps], (size_t)vol->bps);
+            }
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    uint8_t *buf;
+    uint8_t *loaded;
+    uint8_t *dirty;
+    uint32_t spf;
+    uint16_t bps;
+    uint16_t max_secs;
+} fat_txn_t;
+
+static void fat_txn_free(fat_txn_t *txn) {
+    free(txn->buf);
+    free(txn->loaded);
+    free(txn->dirty);
+    memset(txn, 0, sizeof(*txn));
+}
+
+static bool fat_txn_init(fat_txn_t *txn, const remote_fat_vol_t *vol, uint16_t max_secs) {
+    uint32_t spf = (uint32_t)vol->bpb.sectors_per_fat;
+    uint32_t bps = (uint32_t)vol->bps;
+
+    memset(txn, 0, sizeof(*txn));
+    if ((spf == 0UL) || (bps == 0UL) || (spf > (0x400000UL / bps))) {
+        cli_error("unsupported FAT size (%lu sectors x %lu bytes)",
+                  (unsigned long)spf, (unsigned long)bps);
+        return false;
+    }
+
+    txn->buf = (uint8_t *)calloc((size_t)spf * (size_t)bps, 1U);
+    txn->loaded = (uint8_t *)calloc((size_t)spf, 1U);
+    txn->dirty = (uint8_t *)calloc((size_t)spf, 1U);
+    if ((txn->buf == NULL) || (txn->loaded == NULL) || (txn->dirty == NULL)) {
+        fat_txn_free(txn);
+        cli_error("out of memory while allocating FAT buffer");
+        return false;
+    }
+    txn->spf = spf;
+    txn->bps = vol->bps;
+    txn->max_secs = (max_secs > 0U) ? max_secs : 1U;
+    return true;
+}
+
+static bool fat_txn_ensure_sector(
+    olnk_client_t *cli,
+    const remote_fat_vol_t *vol,
+    fat_txn_t *txn,
+    uint32_t sec_off
+) {
+    uint32_t count;
+    uint32_t i;
+    olnk_sector_io_resp_t ior;
+
+    if (sec_off >= txn->spf) {
+        return false;
+    }
+    if (txn->loaded[sec_off] != 0U) {
+        return true;
+    }
+
+    count = 1UL;
+    while ((count < (uint32_t)txn->max_secs) &&
+           ((sec_off + count) < txn->spf) &&
+           (txn->loaded[sec_off + count] == 0U)) {
+        count += 1UL;
+    }
+
+    if (sector_io_bad(olnk_client_read_sectors(
+             cli, vol->unit, vol->bpb.media_descriptor,
+             vol->fat_start_lba + sec_off, (uint16_t)count, vol->bps,
+             &txn->buf[(size_t)sec_off * (size_t)vol->bps],
+             count * (uint32_t)vol->bps, &ior), &ior, "reading from the drive")) {
+        return false;
+    }
+
+    for (i = 0UL; i < count; ++i) {
+        txn->loaded[sec_off + i] = 1U;
+    }
+    return true;
+}
+
+static bool fat_txn_get(
+    olnk_client_t *cli,
+    const remote_fat_vol_t *vol,
+    fat_txn_t *txn,
+    uint16_t cluster,
+    uint16_t *out_val
+) {
+    uint32_t fat_byte_off = vol->is_fat12
+                                ? (((uint32_t)cluster * 3UL) / 2UL)
+                                : ((uint32_t)cluster * 2UL);
+    uint32_t sec_off = fat_byte_off / (uint32_t)vol->bps;
+    uint32_t off_in_sec = fat_byte_off % (uint32_t)vol->bps;
+    uint16_t raw;
+
+    if (!fat_txn_ensure_sector(cli, vol, txn, sec_off)) {
+        return false;
+    }
+    if (((off_in_sec + 1UL) >= (uint32_t)vol->bps) && ((sec_off + 1UL) < txn->spf)) {
+        if (!fat_txn_ensure_sector(cli, vol, txn, sec_off + 1UL)) {
+            return false;
+        }
+    }
+
+    raw = olnk_read_u16_le(&txn->buf[fat_byte_off]);
+    if (vol->is_fat12) {
+        *out_val = ((cluster & 1U) != 0U) ? (uint16_t)(raw >> 4U) : (uint16_t)(raw & 0x0FFFU);
+    } else {
+        *out_val = raw;
+    }
+    return true;
+}
+
+static bool fat_txn_set(
+    olnk_client_t *cli,
+    const remote_fat_vol_t *vol,
+    fat_txn_t *txn,
+    uint16_t cluster,
+    uint16_t value
+) {
+    uint32_t fat_byte_off = vol->is_fat12
+                                ? (((uint32_t)cluster * 3UL) / 2UL)
+                                : ((uint32_t)cluster * 2UL);
+    uint32_t sec_off = fat_byte_off / (uint32_t)vol->bps;
+    uint32_t off_in_sec = fat_byte_off % (uint32_t)vol->bps;
+    bool straddles = ((off_in_sec + 1UL) >= (uint32_t)vol->bps) && ((sec_off + 1UL) < txn->spf);
+
+    if (!fat_txn_ensure_sector(cli, vol, txn, sec_off)) {
+        return false;
+    }
+    if (straddles && !fat_txn_ensure_sector(cli, vol, txn, sec_off + 1UL)) {
+        return false;
+    }
+
+    if (vol->is_fat12) {
+        uint16_t raw = olnk_read_u16_le(&txn->buf[fat_byte_off]);
+        if ((cluster & 1U) != 0U) {
+            raw = (uint16_t)((raw & 0x000FU) | (((uint32_t)(value & 0x0FFFU) << 4U) & 0xFFF0U));
+        } else {
+            raw = (uint16_t)((raw & 0xF000U) | (value & 0x0FFFU));
+        }
+        olnk_write_u16_le(&txn->buf[fat_byte_off], raw);
+    } else {
+        olnk_write_u16_le(&txn->buf[fat_byte_off], value);
+    }
+
+    txn->dirty[sec_off] = 1U;
+    if (straddles) {
+        txn->dirty[sec_off + 1UL] = 1U;
+    }
+    return true;
+}
+
+static bool fat_txn_flush(
+    olnk_client_t *cli,
+    remote_fat_vol_t *vol,
+    const fat_txn_t *txn
+) {
+    uint8_t fat_idx;
+    uint16_t i;
+    olnk_sector_io_resp_t ior;
+
+    for (fat_idx = 0U; fat_idx < vol->bpb.num_fats; ++fat_idx) {
+        uint32_t fat_base = vol->fat_start_lba + ((uint32_t)fat_idx * txn->spf);
+        uint32_t sec_off = 0UL;
+
+        while (sec_off < txn->spf) {
+            uint32_t run_len = 0UL;
+            if (txn->dirty[sec_off] == 0U) {
+                sec_off += 1UL;
+                continue;
+            }
+            while (((sec_off + run_len) < txn->spf) &&
+                   (run_len < (uint32_t)txn->max_secs) &&
+                   (txn->dirty[sec_off + run_len] != 0U)) {
+                run_len += 1UL;
+            }
+            if (sector_io_bad(olnk_client_write_sectors_checked(
+                     cli, vol->unit, vol->bpb.media_descriptor,
+                     fat_base + sec_off, (uint16_t)run_len, vol->bps,
+                     &txn->buf[(size_t)sec_off * (size_t)vol->bps],
+                     run_len * (uint32_t)vol->bps, false, &ior), &ior,
+                     "writing to the drive")) {
+                vol->fat_cache_secs = 0U;
+                return false;
+            }
+            sec_off += run_len;
+        }
+    }
+
+    /* Keep any overlapping sectors in the FAT cache up to date. */
+    if (vol->fat_cache_secs != 0U) {
+        for (i = 0U; i < vol->fat_cache_secs; ++i) {
+            uint32_t lba = vol->fat_cache_lba + (uint32_t)i;
+            if ((lba >= vol->fat_start_lba) && (lba < (vol->fat_start_lba + txn->spf))) {
+                uint32_t sec_off = lba - vol->fat_start_lba;
+                if (txn->dirty[sec_off] != 0U) {
+                    memcpy(&vol->fat_cache[(size_t)i * (size_t)vol->bps],
+                           &txn->buf[(size_t)sec_off * (size_t)vol->bps],
+                           (size_t)vol->bps);
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -2282,7 +2508,8 @@ static bool fat_put_data(
 ) {
     static uint8_t io_buf[OLNK_MAX_PAYLOAD_SIZE];
     uint16_t first_cluster = 0U;
-    uint16_t prev_cluster = 0U;
+    uint16_t *chain = NULL;
+    uint32_t needed_clusters = 0UL;
     uint32_t remaining = file_size;
     uint16_t max_secs;
     uint8_t ent32[32];
@@ -2297,64 +2524,138 @@ static bool fat_put_data(
     if ((progress_label != NULL) && (file_size > 0UL)) {
         cli_progress_begin(progress_label, (uint64_t)file_size);
     }
-    while (remaining > 0UL) {
-        uint16_t cur_cluster = 0U;
-        uint16_t hint = (prev_cluster >= 2U) ? (uint16_t)(prev_cluster + 1U) : 2U;
-        uint32_t lba;
-        uint16_t secs_left;
 
-        if (!remote_fat_alloc_cluster(cli, volp, hint, &cur_cluster)) {
-            if (first_cluster >= 2U) {
-                (void)remote_fat_free_chain(cli, volp, first_cluster);
-            }
+    if (file_size > 0UL) {
+        fat_txn_t txn;
+        uint32_t cluster_bytes = (uint32_t)volp->bpb.sectors_per_cluster * (uint32_t)volp->bps;
+        uint32_t total;
+        uint32_t start;
+        uint32_t step;
+        uint32_t found = 0UL;
+        uint32_t cur_idx = 0UL;
+        uint16_t last_cluster = 0U;
+
+        if (volp->max_cluster < 2UL) {
+            cli_error("no data clusters available on volume");
             return false;
         }
-        if (first_cluster == 0U) {
-            first_cluster = cur_cluster;
-        }
-        if (prev_cluster != 0U) {
-            if (!remote_fat_set_cluster(cli, volp, prev_cluster, cur_cluster)) {
-                (void)remote_fat_free_chain(cli, volp, first_cluster);
-                return false;
-            }
+        needed_clusters = ((file_size - 1UL) / cluster_bytes) + 1UL;
+        total = volp->max_cluster - 1UL;
+        if (needed_clusters > total) {
+            cli_error("remote volume is full (no free clusters)");
+            return false;
         }
 
-        lba = volp->data_start_lba +
-              ((uint32_t)(cur_cluster - 2U) * (uint32_t)volp->bpb.sectors_per_cluster);
-        secs_left = (uint16_t)volp->bpb.sectors_per_cluster;
+        chain = (uint16_t *)malloc((size_t)needed_clusters * sizeof(*chain));
+        if (chain == NULL) {
+            cli_error("out of memory while allocating cluster chain");
+            return false;
+        }
+        if (!fat_txn_init(&txn, volp, max_secs)) {
+            free(chain);
+            return false;
+        }
 
-        while (secs_left > 0U) {
-            uint16_t chunk = (secs_left > max_secs) ? max_secs : secs_left;
-            uint32_t chunk_bytes = (uint32_t)chunk * (uint32_t)volp->bps;
-            uint32_t to_read = (remaining < chunk_bytes) ? remaining : chunk_bytes;
-            olnk_sector_io_resp_t ior;
-
-            if (stop_requested_error()) {
-                (void)remote_fat_free_chain(cli, volp, first_cluster);
+        /* 1. Allocate and link the entire cluster chain in memory. */
+        start = ((volp->alloc_hint >= 2U) && ((uint32_t)volp->alloc_hint <= volp->max_cluster))
+                    ? (uint32_t)(volp->alloc_hint - 2U)
+                    : 0UL;
+        for (step = 0UL; (step < total) && (found < needed_clusters); ++step) {
+            uint16_t cand = (uint16_t)(2UL + ((start + step) % total));
+            uint16_t val = 0U;
+            if (!fat_txn_get(cli, volp, &txn, cand, &val)) {
+                fat_txn_free(&txn);
+                free(chain);
                 return false;
             }
-            memset(io_buf, 0, (size_t)chunk_bytes);
-            if (to_read > 0UL) {
-                if (!read_fn(io_buf, (size_t)to_read, ud)) {
-                    cli_error("local read failed");
-                    (void)remote_fat_free_chain(cli, volp, first_cluster);
+            if (val == 0U) {
+                if (found > 0UL) {
+                    if (!fat_txn_set(cli, volp, &txn, last_cluster, cand)) {
+                        fat_txn_free(&txn);
+                        free(chain);
+                        return false;
+                    }
+                }
+                if (!fat_txn_set(cli, volp, &txn, cand, remote_fat_eof_val(volp))) {
+                    fat_txn_free(&txn);
+                    free(chain);
                     return false;
                 }
-                remaining -= to_read;
+                chain[found] = cand;
+                last_cluster = cand;
+                found += 1UL;
             }
-            if (sector_io_bad(olnk_client_write_sectors_checked(
-                     cli, volp->unit, volp->bpb.media_descriptor,
-                     lba, chunk, volp->bps, io_buf, (uint32_t)sizeof(io_buf), false, &ior), &ior,
-                     "writing to the drive")) {
-                (void)remote_fat_free_chain(cli, volp, first_cluster);
-                return false;
+        }
+        if (found < needed_clusters) {
+            cli_error("remote volume is full (no free clusters)");
+            fat_txn_free(&txn);
+            free(chain);
+            return false;
+        }
+        first_cluster = chain[0];
+
+        /* 2. Write file data in contiguous runs of up to OLNK_MAX_PAYLOAD_SIZE. */
+        while (cur_idx < needed_clusters) {
+            uint32_t run_clusters = 1UL;
+            uint32_t lba;
+            uint32_t secs_left;
+
+            while (((cur_idx + run_clusters) < needed_clusters) &&
+                   (chain[cur_idx + run_clusters] ==
+                    (uint16_t)(chain[cur_idx + run_clusters - 1UL] + 1U))) {
+                run_clusters += 1UL;
             }
-            cli_progress_update(g_progress_base + (uint64_t)(file_size - remaining));
-            lba += (uint32_t)chunk;
-            secs_left = (uint16_t)(secs_left - chunk);
+
+            lba = volp->data_start_lba +
+                  ((uint32_t)(chain[cur_idx] - 2U) * (uint32_t)volp->bpb.sectors_per_cluster);
+            secs_left = run_clusters * (uint32_t)volp->bpb.sectors_per_cluster;
+
+            while (secs_left > 0UL) {
+                uint16_t chunk = (secs_left > (uint32_t)max_secs) ? max_secs : (uint16_t)secs_left;
+                uint32_t chunk_bytes = (uint32_t)chunk * (uint32_t)volp->bps;
+                uint32_t to_read = (remaining < chunk_bytes) ? remaining : chunk_bytes;
+                olnk_sector_io_resp_t ior;
+
+                if (stop_requested_error()) {
+                    fat_txn_free(&txn);
+                    free(chain);
+                    return false;
+                }
+                memset(io_buf, 0, (size_t)chunk_bytes);
+                if (to_read > 0UL) {
+                    if (!read_fn(io_buf, (size_t)to_read, ud)) {
+                        cli_error("local read failed");
+                        fat_txn_free(&txn);
+                        free(chain);
+                        return false;
+                    }
+                    remaining -= to_read;
+                }
+                if (sector_io_bad(olnk_client_write_sectors_checked(
+                         cli, volp->unit, volp->bpb.media_descriptor,
+                         lba, chunk, volp->bps, io_buf, (uint32_t)sizeof(io_buf), false, &ior), &ior,
+                         "writing to the drive")) {
+                    fat_txn_free(&txn);
+                    free(chain);
+                    return false;
+                }
+                cli_progress_update(g_progress_base + (uint64_t)(file_size - remaining));
+                lba += (uint32_t)chunk;
+                secs_left -= (uint32_t)chunk;
+            }
+
+            cur_idx += run_clusters;
         }
 
-        prev_cluster = cur_cluster;
+        /* 3. Flush dirty FAT sectors to every FAT copy before making the entry live. */
+        if (!fat_txn_flush(cli, volp, &txn)) {
+            fat_txn_free(&txn);
+            free(chain);
+            return false;
+        }
+        volp->alloc_hint = (uint16_t)(last_cluster + 1U);
+        fat_txn_free(&txn);
+        free(chain);
     }
 
     memset(ent32, 0, sizeof(ent32));
