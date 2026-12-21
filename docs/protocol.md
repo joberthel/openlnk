@@ -144,7 +144,7 @@ De-interleaved from optional per-byte UART echo pacing, every frame has the exac
      echo_bit = (header & 0x04) | (local_requires_echo ? 0x04 : 0x00)
      ack_hdr  = ((~header) & 0xFB) | echo_bit
      ```
-     *Note:* `local_requires_echo` is enabled whenever `/V` (timer/interrupt compatibility) is active, when running under a multitasker/emulator, or when conservative pacing is desired. When `header` has bit 2 = `0`:
+     *Note:* `local_requires_echo` is enabled whenever `/V` (timer/interrupt compatibility) is active, when running under a multitasker/emulator, or when conservative pacing is desired. The desktop tools (`opensvr`, `openlnk`) default to Burst and enable `local_requires_echo` only with `--force-echo`, while `OPENSVR.EXE` enables it automatically when the UART lacks a FIFO. When `header` has bit 2 = `0`:
      - **Echo-Paced Mode (`echo_bit = 0x04`):** `ack_hdr == ~header` (i.e. `header ^ ack_hdr == 0xFF`).
      - **Burst (No-Echo) Mode (`echo_bit = 0x00`):** `ack_hdr == (~header) & 0xFB` (i.e. `header ^ ack_hdr == 0xFB`).
    - Sender verifies `(ack_hdr & 0xFB) == ((~header) & 0xFB)` and extracts `echo_mode = (ack_hdr & 0x04) != 0`.

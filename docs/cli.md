@@ -29,7 +29,7 @@ Advanced options, for developers and testing:
 | Option | Description |
 | :--- | :--- |
 | `--pipe <prefix>` | Use named pipes `<prefix>.in` / `<prefix>.out` instead of a serial port, e.g. for 86Box (Linux and macOS) |
-| `--burst` | Accept data without byte-by-byte echo (faster on good links) |
+| `--force-echo` | Require byte-by-byte echo when receiving (slower, safer on bad links; default: burst) |
 | `--pace-us <us>` | Wait this many microseconds after each byte sent, in pipe mode (default `0`) |
 | `--self-test` | Run the built-in self-test and exit |
 
@@ -93,7 +93,6 @@ Advanced options, for developers and testing:
 | :--- | :--- |
 | `--pipe <prefix>` | Use named pipes `<prefix>.in` / `<prefix>.out` instead of a serial port, e.g. for 86Box (Linux and macOS) |
 | `--peer-pipe <prefix>` | Like `--pipe`, but connect to an `opensvr --pipe <prefix>` running on the same computer |
-| `--burst` | Don't ask for byte-by-byte echo when receiving (default; use `--force-echo` to require echo) |
 | `--pace-us <us>` | Wait this many microseconds after each byte sent, in pipe modes (default `0`) |
 | `--retries <n>` | Connection attempts before giving up (default `25`) |
 | `--self-test` | Run the built-in self-test and exit |

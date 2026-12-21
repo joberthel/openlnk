@@ -15,7 +15,7 @@
  *   --lpt3 <path|->        Attach virtual LPT3 printer spooler (file append or stdout)
  *   --baud <rate>          Maximum negotiated baud rate (1200..115200, default 115200)
  *   --read-only            Expose all drives read-only (returns 0x8100 on writes)
- *   --burst                Allow Burst (no-echo) RX mode (default: Echo-Paced RX)
+ *   --force-echo           Require Echo-Paced RX (default: Burst RX)
  *   --pace-us <us>         Optional TX pacing delay per byte in --pipe mode
  *   -q / --quiet, -v / --verbose (-vv), --color=<when>   Message verbosity and color
  */
@@ -2514,7 +2514,7 @@ int main(int argc, char **argv) {
     const char *rcopy_files[32];
     size_t rcopy_file_count = 0U;
     bool read_only = false;
-    bool echo_mode = true;
+    bool echo_mode = false;
     bool verbose = false;
     int i;
     size_t k;
@@ -2608,8 +2608,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--read-only") == 0) {
             read_only = true;
-        } else if (strcmp(argv[i], "--burst") == 0) {
-            echo_mode = false;
+        } else if (strcmp(argv[i], "--force-echo") == 0) {
+            echo_mode = true;
         } else if ((strcmp(argv[i], "--pace-us") == 0) && ((i + 1) < argc)) {
             pace_us = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if ((strcmp(argv[i], "--idle-timeout") == 0) && ((i + 1) < argc)) {

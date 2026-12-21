@@ -109,9 +109,11 @@ OPENSVR [drives...] [/COM1../COM4] [/BAUD:rate] [/RO] [/BURST] [/V]
 | `/COM1`..`/COM4` | `/COM1` | Serial port selection |
 | `/BAUD:<rate>` | `115200` | Maximum negotiated baud rate (`1200`..`115200`) |
 | `/RO` | Read-Write | Write-protect all exposed drives (returns DOS error `0x8100` on writes) |
-| `/BURST` | Echo-Paced (`/V`) | Allow Burst (no-echo) frame reception instead of default byte-by-byte Echo RX |
-| `/V` | Enabled | Explicit byte-by-byte Echo-Paced RX mode (default; compatible with `INTERSVR /V`) |
+| `/BURST` | auto | Force Burst (no-echo) frame reception, even on UARTs without FIFO |
+| `/V` | auto | Force byte-by-byte Echo-Paced reception (like `INTERSVR /V`) |
 | `/?`, `/HELP`, `-h`, `--help` | — | Print usage summary and exit |
+
+Without `/BURST` or `/V`, `OPENSVR.EXE` receives in Burst mode on UARTs with a 16-byte FIFO (16550A) and uses Echo-Paced reception on 8250/16450 UARTs. If a Burst frame fails, the sender automatically retries it with echo.
 
 Press **`ESC`**, **`Q`**, or **`Ctrl-C`** to stop `OPENSVR.EXE` and display transfer statistics (`rpcs`, `rd`, `wr`, `err`).
 
@@ -291,6 +293,6 @@ cmake -S cleanroom -B cleanroom/build && cmake --build cleanroom/build --target 
 | :--- | :--- |
 | **`No server response on COM1 (0x03F8)`** | Verify the serial port is enabled in BIOS and matches the physical connector (`COM1` = `0x3F8`, `COM2` = `0x2F8`). Check `OPENSVR`'s startup line, which prints the detected I/O base and UART type (`16550A FIFO` vs `8250/16450`). |
 | **Sync never completes on either side** | Confirm you are using a **null-modem (crossover)** cable (`TX↔RX`, `RX↔TX`, `GND↔GND`), not a straight-through modem cable. On Linux, check serial port permissions (`sudo usermod -aG dialout "$USER"`). |
-| **Timeouts or CRC retries at 57600 / 115200 bps** | Older `8250`/`16450` UARTs lack a 16-byte RX FIFO and can overrun on slow CPUs. Pass `/BAUD:9600` (or `/BAUD:19200`) on DOS and `--baud 9600` on `opensvr`/`openlnk`, and avoid `/BURST` so byte-by-byte echo pacing stays active. |
+| **Timeouts or CRC retries at 57600 / 115200 bps** | Older `8250`/`16450` UARTs lack a 16-byte RX FIFO and can overrun on slow CPUs. Pass `/BAUD:9600` (or `/BAUD:19200`) on DOS and `--baud 9600` on `opensvr`/`openlnk`, and pass `/V` on `OPENSVR.EXE` (and `--force-echo` on `opensvr`/`openlnk`) so byte-by-byte echo pacing stays active. |
 | **`Not ready reading drive D:` after idle pause** | `OPENLNK.SYS` does not emit background keepalives while idle at the prompt. Pressing `R` (Retry) reconnects lazily; to prevent idle drops during long interactive work, run `opensvr --idle-timeout 0` (or increase from the default `60000` ms). |
 | **One-shot `openlnk` fails on 2nd call** | Ensure both peers run current OpenLNK binaries (high-baud line-error fast-drop resets `OPENSVR.EXE` / `opensvr` back to 9600 bps automatically in `< 300 ms`), or use `openlnk ... shell` for persistent interactive sessions. |

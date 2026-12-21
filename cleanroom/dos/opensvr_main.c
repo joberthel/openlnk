@@ -44,7 +44,7 @@ static void on_dos_server_event(const char *name, uint32_t a1, uint32_t a2, void
 static void print_dos_usage(void) {
     olnk_dos_puts(
         "OPENSVR " OLNK_VERSION_STRING " (libopenlnk 16-bit Real-Mode MS-DOS 6.22 server)\n"
-        "Usage: OPENSVR [drives...] [/COM1../COM4] [/BAUD:rate] [/RO] [/BURST]\n"
+        "Usage: OPENSVR [drives...] [/COM1../COM4] [/BAUD:rate] [/RO] [/BURST] [/V]\n"
         "  No drives: all local drives\n"
         "Example: OPENSVR C: /COM1 /BAUD:115200\n"
     );

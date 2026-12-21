@@ -4978,9 +4978,6 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--force-echo") == 0) {
             force_echo = true;
             rx_echo = true;
-        } else if (strcmp(argv[i], "--burst") == 0) {
-            force_echo = false;
-            rx_echo = false;
         } else if (((strcmp(argv[i], "-o") == 0) || (strcmp(argv[i], "--out") == 0)) && ((i + 1) < argc)) {
             if (out_path != NULL) {
                 return cli_usage_error("option '%s' given more than once", argv[i]);

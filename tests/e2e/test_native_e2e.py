@@ -632,12 +632,12 @@ HELP_SECTIONS = ("Usage:", "Options:", "Examples:", "Advanced options", "Exit st
 # Every option the parsers accept (besides the shared -q/-v/--color, which are checked too).
 OPENLNK_OPTIONS = (
     "--port", "--unit", "--baud", "--force-echo", "-o", "--out", "-f", "--force", "-r", "--recursive", "--in", "--lba", "--start", "--count",
-    "--verify", "--pipe", "--peer-pipe", "--burst", "--pace-us", "--retries", "--self-test",
+    "--verify", "--pipe", "--peer-pipe", "--pace-us", "--retries", "--self-test",
     "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
 )
 OPENSVR_OPTIONS = (
     "--port", "--dir", "--image", "--drive", "--label", "--read-only", "--lpt1", "--lpt2", "--lpt3",
-    "--baud", "--idle-timeout", "--rcopy", "--pipe", "--burst", "--pace-us", "--self-test",
+    "--baud", "--idle-timeout", "--rcopy", "--pipe", "--force-echo", "--pace-us", "--self-test",
     "-q", "--quiet", "-v", "--verbose", "--color", "-h", "--help", "--version",
 )
 OPENLNK_COMMANDS = ("info", "ls", "cat", "get", "put", "mkdir", "rm", "dump", "write-sector", "shell", "help")
@@ -678,7 +678,7 @@ def check_cli_invocation_and_help(opensvr: Path, openlnk: Path) -> None:
         if text.index("Advanced options") > text.index("Exit status:"):
             raise AssertionError(f"{prog} --help: Advanced options must come before Exit status")
         advanced = text[text.index("Advanced options"):text.index("Exit status:")]
-        for opt in ("--pipe", "--burst", "--pace-us", "--self-test"):
+        for opt in ("--pipe", "--pace-us", "--self-test"):
             if opt not in advanced:
                 raise AssertionError(f"{prog} --help: {opt} belongs to the Advanced options:\n{advanced}")
 
