@@ -26,12 +26,16 @@ target_include_directories(openlnk_static PUBLIC
     $<INSTALL_INTERFACE:include>
 )
 
-if(MSVC)
-    target_compile_options(openlnk_static PRIVATE /W4 /WX)
-    target_compile_definitions(openlnk_static PRIVATE _CRT_SECURE_NO_WARNINGS)
-else()
-    target_compile_options(openlnk_static PRIVATE -Wall -Wextra -Werror -pedantic)
-endif()
+function(openlnk_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /WX)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic)
+    endif()
+endfunction()
+
+openlnk_apply_warnings(openlnk_static)
 
 set(OPENLNK_FXB_COM "" CACHE FILEPATH
     "Optional path to a built FXB.COM to embed into opensvr (lets --rcopy run without an FXB.COM argument)")
@@ -66,7 +70,15 @@ if(GIT_FOUND)
 endif()
 
 if(OPENLNK_BUILD_DESKTOP)
-    add_executable(opensvr desktop/main_server.c desktop/vfat_dir.c desktop/cli_out.c desktop/cli_progress.c desktop/server_help.c desktop/server_status.c)
+    add_executable(opensvr
+        desktop/main_server.c
+        desktop/desktop_hal.c
+        desktop/vfat_dir.c
+        desktop/cli_out.c
+        desktop/cli_progress.c
+        desktop/server_help.c
+        desktop/server_status.c
+    )
     target_link_libraries(opensvr PRIVATE openlnk_static)
 
     if(OPENLNK_FXB_COM)
@@ -93,7 +105,17 @@ if(OPENLNK_BUILD_DESKTOP)
         message(STATUS "opensvr: embedding FXB.COM (${_fxb_size} bytes) from ${OPENLNK_FXB_COM}")
     endif()
 
-    add_executable(openlnk desktop/main_client.c desktop/cli_out.c desktop/cli_progress.c desktop/cli_xfer.c desktop/cli_tree.c desktop/client_help.c desktop/client_view.c)
+    add_executable(openlnk
+        desktop/main_client.c
+        desktop/desktop_hal.c
+        desktop/client_fat.c
+        desktop/cli_out.c
+        desktop/cli_progress.c
+        desktop/cli_xfer.c
+        desktop/cli_tree.c
+        desktop/client_help.c
+        desktop/client_view.c
+    )
     target_link_libraries(openlnk PRIVATE openlnk_static)
 
     add_executable(openlnk-vector-check desktop/vector_check.c)
@@ -107,12 +129,7 @@ if(OPENLNK_BUILD_DESKTOP)
     endif()
 
     foreach(tool_target opensvr openlnk openlnk-vector-check)
-        if(MSVC)
-            target_compile_options(${tool_target} PRIVATE /W4 /WX)
-            target_compile_definitions(${tool_target} PRIVATE _CRT_SECURE_NO_WARNINGS)
-        else()
-            target_compile_options(${tool_target} PRIVATE -Wall -Wextra -Werror -pedantic)
-        endif()
+        openlnk_apply_warnings(${tool_target})
     endforeach()
 endif()
 
@@ -120,12 +137,7 @@ if(OPENLNK_BUILD_TESTS)
     enable_testing()
     add_executable(test_libopenlnk tests/test_libopenlnk.c)
     target_link_libraries(test_libopenlnk PRIVATE openlnk_static)
-    if(MSVC)
-        target_compile_options(test_libopenlnk PRIVATE /W4 /WX)
-        target_compile_definitions(test_libopenlnk PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(test_libopenlnk PRIVATE -Wall -Wextra -Werror -pedantic)
-    endif()
+    openlnk_apply_warnings(test_libopenlnk)
     add_test(NAME libopenlnk_unit_loopback COMMAND test_libopenlnk)
 
     add_executable(test_dos_hal
@@ -137,12 +149,7 @@ if(OPENLNK_BUILD_TESTS)
     )
     target_include_directories(test_dos_hal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dos)
     target_link_libraries(test_dos_hal PRIVATE openlnk_static)
-    if(MSVC)
-        target_compile_options(test_dos_hal PRIVATE /W4 /WX)
-        target_compile_definitions(test_dos_hal PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(test_dos_hal PRIVATE -Wall -Wextra -Werror -pedantic)
-    endif()
+    openlnk_apply_warnings(test_dos_hal)
     add_test(NAME libopenlnk_dos_hal_16bit COMMAND test_dos_hal)
 
     add_executable(test_esp32_hal
@@ -156,12 +163,7 @@ if(OPENLNK_BUILD_TESTS)
     )
     target_include_directories(test_esp32_hal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp32/include)
     target_link_libraries(test_esp32_hal PRIVATE openlnk_static)
-    if(MSVC)
-        target_compile_options(test_esp32_hal PRIVATE /W4 /WX)
-        target_compile_definitions(test_esp32_hal PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(test_esp32_hal PRIVATE -Wall -Wextra -Werror -pedantic)
-    endif()
+    openlnk_apply_warnings(test_esp32_hal)
     add_test(NAME libopenlnk_esp32_hal COMMAND test_esp32_hal)
 
     add_executable(test_vfat_dir
@@ -170,11 +172,6 @@ if(OPENLNK_BUILD_TESTS)
     )
     target_include_directories(test_vfat_dir PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/desktop)
     target_link_libraries(test_vfat_dir PRIVATE openlnk_static)
-    if(MSVC)
-        target_compile_options(test_vfat_dir PRIVATE /W4 /WX)
-        target_compile_definitions(test_vfat_dir PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(test_vfat_dir PRIVATE -Wall -Wextra -Werror -pedantic)
-    endif()
+    openlnk_apply_warnings(test_vfat_dir)
     add_test(NAME libopenlnk_vfat_dir COMMAND test_vfat_dir)
 endif()
