@@ -17,7 +17,7 @@ Compiled with Open Watcom v2 (`-ms -0 -za99 -wx -we -os -zm -s -zl` + WASM `-0`;
 | Binary | Format | Disk Size (CI Budget) | Conventional RAM (Stack) | `clibs.lib` | Purpose |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`OPENLNK.SYS`** | MS-DOS Block Device Driver (raw binary) | `16,038 B` / `15.7 KiB` (`<= 16.5 KiB`) | `13,792 B` (`/DRIVES:4`; `14.0 KB` / `13.67 KiB` in `MEM /C`, `13,936 B` max 8-drv; `896 B` private stack) | `0` | Mounts remote drives as native DOS letters (`D:`, `E:`, ...) via `CONFIG.SYS` |
-| **`OPENSVR.EXE`** | DOS MZ Executable | `17,216 B` / `16.8 KiB` (`<= 17.0 KiB`) | `31,440 B` / `30.7 KiB` (`3,072 B` stack) | `0` | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
+| **`OPENSVR.EXE`** | DOS MZ Executable | `17,216 B` / `16.8 KiB` (`<= 17.25 KiB` / `17,664 B`) | `31,440 B` / `30.7 KiB` (`3,072 B` stack) | `0` | Serves local DOS drives (hard disks, floppies, RAMDrives) over `COM1`–`COM4` |
 | **`OPENLNK.EXE`** | DOS MZ Executable | `11,596 B` / `11.3 KiB` (`<= 12.0 KiB`) | `23,472 B` / `22.9 KiB` (`3,072 B` stack) | `0` | Standalone one-shot client CLI (drive info, `/DIR`, `/GET`) without reboot |
 | **`FXB.COM`** | DOS `.COM` Binary | `<= 2,048 B` / `2.0 KiB` (zero `0x1A` bytes) | `8086/8088` `.COM` (`~10 KiB`) | `0` | `/RCOPY` Phase 2 bare-PC bootstrap receiver (`CTTY COM1` -> 38400 bps CRC-16) |
 
@@ -260,6 +260,11 @@ docker run --rm --platform linux/amd64 -v "$PWD:/workspace" openlnk-watcom
 # Optional 4 KiB payload build (4 KiB bounce buffer for OPENLNK.SYS, tighter 4 KiB buffers for EXEs):
 docker run --rm --platform linux/amd64 -v "$PWD:/workspace" openlnk-watcom \
   make -C cleanroom/dos -f Makefile.watcom clean all MAX_PAYLOAD=4096 SYS_MAX_PAYLOAD=4096
+
+# Optional compatibility build with openwatcom.org portable v2 (verify with --no-size-budget).
+# Note: binl/ ships static 32-bit x86 binaries (amd64 Linux, or Apple Silicon via OrbStack / Docker Desktop with QEMU).
+docker build --platform linux/amd64 -t openlnk-watcom-owp -f tools/docker/Dockerfile.watcom-owp .
+docker run --rm --platform linux/amd64 -v "$PWD:/workspace" openlnk-watcom-owp
 ```
 
 Outputs are written to `cleanroom/dos/build/` (`OPENLNK.SYS`, `OPENSVR.EXE`, `OPENLNK.EXE`, `FXB.COM`, and linker maps `OPENLNK.MAP`, `OPENSVR.MAP`, `OPENLNKX.MAP`).
@@ -279,6 +284,9 @@ make -C cleanroom/dos -f Makefile.watcom
 ```bash
 # Verify MZ/.SYS headers, 0 clibs.lib modules, discardable INIT layout, and tightened size budgets:
 python3 tools/ci/verify_dos_binaries.py --build-dir cleanroom/dos/build
+
+# Run the 19 libopenlnk unit tests (large model) under headless DOSBox-X:
+python3 tools/ci/run_dos_unit_tests.py --watcom-docker openlnk-watcom
 
 # Run host simulated-16550A + INT 25h/26h + OPENLNK.SYS Request Header test suite (164/164):
 cmake -S cleanroom -B cleanroom/build && cmake --build cleanroom/build --target test_dos_hal

@@ -42,7 +42,7 @@ jobs:
           python3 -m json.tool esp32/library.json > /dev/null
           python3 -m json.tool release-please-config.json > /dev/null
           python3 -m json.tool .release-please-manifest.json > /dev/null
-          python3 -m py_compile esp32/pio_build.py esp32/tools/make_arduino_bundle.py tools/bench/run_dos_ram_benchmark.py tests/e2e/test_native_e2e.py
+          python3 -m py_compile esp32/pio_build.py esp32/tools/make_arduino_bundle.py tools/bench/run_dos_ram_benchmark.py tools/ci/verify_dos_binaries.py tools/ci/run_dos_unit_tests.py tests/e2e/test_native_e2e.py
 
   c99-native-build:
     name: C99 Native (${{ matrix.os }} / ${{ matrix.compiler }})
@@ -141,6 +141,9 @@ jobs:
   dos-16bit-watcom:
     name: MS-DOS 16-Bit Real-Mode (Open Watcom v2)
     runs-on: ubuntu-latest
+    env:
+      WATCOM_RELEASE: 2026-12-05-Build
+      WATCOM_SHA256: 04dad87fb4193e697cdfb6ad3a32c92c8ea58ae1e4aa2dddddfedd52b25753d5
     steps:
       - uses: actions/checkout@v4
 
@@ -148,33 +151,116 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache Open Watcom v2 snapshot
+      - name: Cache Open Watcom v2 (${{ env.WATCOM_RELEASE }})
         id: cache-watcom
         uses: actions/cache@v4
         with:
-          path: /opt/watcom
-          key: open-watcom-v2-linux-x64-v1
+          path: ${{ runner.temp }}/watcom
+          key: open-watcom-v2-${{ env.WATCOM_RELEASE }}-${{ env.WATCOM_SHA256 }}-linux-x64
 
       - name: Install Open Watcom v2
         if: steps.cache-watcom.outputs.cache-hit != 'true'
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
         run: |
-          sudo mkdir -p /opt/watcom
-          curl -fsSL "https://github.com/open-watcom/open-watcom-v2/releases/download/Current-build/ow-snapshot.tar.xz" \
-            | sudo tar -xJf - -C /opt/watcom
+          TMP_ARCHIVE="$(mktemp)"
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 \
+            "https://github.com/open-watcom/open-watcom-v2/releases/download/${WATCOM_RELEASE}/ow-snapshot.tar.xz" \
+            -o "$TMP_ARCHIVE"
+          echo "${WATCOM_SHA256}  ${TMP_ARCHIVE}" | sha256sum -c -
+          mkdir -p "$WATCOM"
+          tar -xJf "$TMP_ARCHIVE" -C "$WATCOM"
 
       - name: Cross-compile 16-bit DOS OPENSVR.EXE, OPENLNK.EXE & OPENLNK.SYS
         env:
-          WATCOM: /opt/watcom
-          INCLUDE: /opt/watcom/h
+          WATCOM: ${{ runner.temp }}/watcom
+          INCLUDE: ${{ runner.temp }}/watcom/h
         run: |
           export PATH="$WATCOM/binl64:$PATH"
           make -C cleanroom/dos -f Makefile.watcom
           python3 tools/ci/verify_dos_binaries.py --build-dir cleanroom/dos/build
 
+      - name: Run libopenlnk DOS unit tests under DOSBox-X
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
+          INCLUDE: ${{ runner.temp }}/watcom/h
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosbox-x
+          export PATH="$WATCOM/binl64:$PATH"
+          python3 tools/ci/run_dos_unit_tests.py
+
       - name: Upload 16-bit DOS build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: openlnk-dos-16bit-binaries
+          path: |
+            cleanroom/dos/build/OPENSVR.EXE
+            cleanroom/dos/build/OPENLNK.EXE
+            cleanroom/dos/build/OPENLNK.SYS
+            cleanroom/dos/build/FXB.COM
+            cleanroom/dos/build/OPENSVR.MAP
+            cleanroom/dos/build/OPENLNKX.MAP
+            cleanroom/dos/build/OPENLNK.MAP
+
+  dos-16bit-watcom-owp:
+    name: MS-DOS 16-Bit Real-Mode (openwatcom.org v2)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      OWP_URL: http://openwatcom.org/ftp/source/ow_portable_v2_stable.zip
+      OWP_SHA256: 46b7ed4298a76af7cf9206ae0842a043979c24515d0a8f805a1d1b5b24c3a0f3
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache openwatcom.org portable v2
+        id: cache-watcom-owp
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/watcom
+          key: open-watcom-owp-v2-${{ env.OWP_SHA256 }}-linux
+
+      - name: Install openwatcom.org portable v2
+        if: steps.cache-watcom-owp.outputs.cache-hit != 'true'
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
+        run: |
+          TMP_ZIP="$(mktemp)"
+          trap 'rm -f "$TMP_ZIP"' EXIT
+          curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-time 120 \
+            "$OWP_URL" -o "$TMP_ZIP"
+          echo "${OWP_SHA256}  ${TMP_ZIP}" | sha256sum -c -
+          mkdir -p "$WATCOM"
+          unzip -q "$TMP_ZIP" -d "$WATCOM"
+
+      - name: Cross-compile & verify structural layout (openwatcom.org v2)
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
+          INCLUDE: ${{ runner.temp }}/watcom/h
+        run: |
+          export PATH="$WATCOM/binl:$PATH"
+          make -C cleanroom/dos -f Makefile.watcom
+          python3 tools/ci/verify_dos_binaries.py --build-dir cleanroom/dos/build --no-size-budget
+
+      - name: Run libopenlnk DOS unit tests under DOSBox-X
+        env:
+          WATCOM: ${{ runner.temp }}/watcom
+          INCLUDE: ${{ runner.temp }}/watcom/h
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosbox-x
+          export PATH="$WATCOM/binl:$PATH"
+          python3 tools/ci/run_dos_unit_tests.py
+
+      - name: Upload 16-bit DOS build artifacts (openwatcom.org v2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: openlnk-dos-16bit-binaries-owp
           path: |
             cleanroom/dos/build/OPENSVR.EXE
             cleanroom/dos/build/OPENLNK.EXE
