@@ -38,6 +38,7 @@
 #include "openlnk/storage.h"
 #include "openlnk/version.h"
 #include "vfat_dir.h"
+#include "desktop_hal.h"
 #include "cli_out.h"
 #include "cli_progress.h"
 #include "server_help.h"
@@ -48,6 +49,7 @@
 #endif
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,15 +60,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <signal.h>
 #else
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/ioctl.h>
-#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -1725,200 +1721,11 @@ static int run_rcopy_over_transport(
 
 #endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
 
-#if defined(_WIN32)
-
-typedef struct {
-    HANDLE h;
-    uint32_t last_rx_timeout_ms;
-    uint32_t last_tx_timeout_ms;
-    bool timeouts_valid;
-} win32_hal_t;
-
-static bool win32_normalize_com_port(const char *port_path, char *out, size_t out_cap) {
-    size_t len;
-    int n;
-
-    if ((port_path == NULL) || (port_path[0] == '\0') || (out == NULL) || (out_cap < 8U)) {
-        return false;
-    }
-    if ((strncmp(port_path, "\\\\.\\", 4) == 0) || (strncmp(port_path, "\\\\?\\", 4) == 0)) {
-        len = strlen(port_path);
-        if (len >= out_cap) {
-            return false;
-        }
-        memcpy(out, port_path, len + 1U);
-        return true;
-    }
-    if ((strchr(port_path, '\\') == NULL) && (strchr(port_path, '/') == NULL)) {
-        char base[128];
-        len = strlen(port_path);
-        if (len >= sizeof(base)) {
-            return false;
-        }
-        memcpy(base, port_path, len + 1U);
-        if ((len > 0U) && (base[len - 1U] == ':')) {
-            base[len - 1U] = '\0';
-        }
-        n = snprintf(out, out_cap, "\\\\.\\%s", base);
-        return (n > 0) && ((size_t)n < out_cap);
-    }
-    len = strlen(port_path);
-    if (len >= out_cap) {
-        return false;
-    }
-    memcpy(out, port_path, len + 1U);
-    return true;
+static int server_abort_io(void) {
+    return (g_abort_io_on_stop && g_stop_requested) ? 1 : 0;
 }
 
-static bool win32_serial_configure(HANDLE h, uint32_t bps) {
-    DCB dcb;
-    memset(&dcb, 0, sizeof(dcb));
-    dcb.DCBlength = (DWORD)sizeof(dcb);
-    if (!GetCommState(h, &dcb)) {
-        return false;
-    }
-    dcb.BaudRate = (DWORD)bps;
-    dcb.ByteSize = 8U;
-    dcb.Parity = NOPARITY;
-    dcb.StopBits = ONESTOPBIT;
-    dcb.fBinary = TRUE;
-    dcb.fParity = FALSE;
-    dcb.fOutxCtsFlow = FALSE;
-    dcb.fOutxDsrFlow = FALSE;
-    dcb.fDtrControl = DTR_CONTROL_ENABLE;
-    dcb.fDsrSensitivity = FALSE;
-    dcb.fTXContinueOnXoff = TRUE;
-    dcb.fOutX = FALSE;
-    dcb.fInX = FALSE;
-    dcb.fErrorChar = FALSE;
-    dcb.fNull = FALSE;
-    dcb.fRtsControl = RTS_CONTROL_ENABLE;
-    dcb.fAbortOnError = FALSE;
-    return SetCommState(h, &dcb) != 0;
-}
-
-static bool win32_update_timeouts(win32_hal_t *hal, uint32_t rx_timeout_ms, uint32_t tx_timeout_ms) {
-    COMMTIMEOUTS cto;
-    if (hal->timeouts_valid &&
-        (hal->last_rx_timeout_ms == rx_timeout_ms) &&
-        (hal->last_tx_timeout_ms == tx_timeout_ms)) {
-        return true;
-    }
-    memset(&cto, 0, sizeof(cto));
-    if (rx_timeout_ms == 0UL) {
-        cto.ReadIntervalTimeout = MAXDWORD;
-        cto.ReadTotalTimeoutMultiplier = 0UL;
-        cto.ReadTotalTimeoutConstant = 0UL;
-    } else {
-        DWORD rx_ms = (rx_timeout_ms >= 0xFFFFFFFEUL) ? 0xFFFFFFFEUL : (DWORD)rx_timeout_ms;
-        cto.ReadIntervalTimeout = MAXDWORD;
-        cto.ReadTotalTimeoutMultiplier = MAXDWORD;
-        cto.ReadTotalTimeoutConstant = rx_ms;
-    }
-    cto.WriteTotalTimeoutMultiplier = 0UL;
-    cto.WriteTotalTimeoutConstant = (tx_timeout_ms == 0UL) ? 1UL : (DWORD)tx_timeout_ms;
-    if (!SetCommTimeouts(hal->h, &cto)) {
-        return false;
-    }
-    hal->last_rx_timeout_ms = rx_timeout_ms;
-    hal->last_tx_timeout_ms = tx_timeout_ms;
-    hal->timeouts_valid = true;
-    return true;
-}
-
-static bool win32_hal_set_baud(uint32_t baudrate, void *ud) {
-    win32_hal_t *hal = (win32_hal_t *)ud;
-    (void)FlushFileBuffers(hal->h);
-    return win32_serial_configure(hal->h, baudrate);
-}
-
-static int win32_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    win32_hal_t *hal = (win32_hal_t *)ud;
-    DWORD got = 0UL;
-    DWORD want = (len > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)len;
-    if (g_abort_io_on_stop && g_stop_requested) {
-        return -1; /* --rcopy was interrupted */
-    }
-    if (!win32_update_timeouts(hal, timeout_ms, hal->last_tx_timeout_ms)) {
-        return -1;
-    }
-    if (!ReadFile(hal->h, buf, want, &got, NULL)) {
-        return -1;
-    }
-    return (int)got;
-}
-
-static int win32_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    win32_hal_t *hal = (win32_hal_t *)ud;
-    size_t sent = 0U;
-    if (g_abort_io_on_stop && g_stop_requested) {
-        return -1; /* --rcopy was interrupted */
-    }
-    if (!win32_update_timeouts(hal, hal->last_rx_timeout_ms, timeout_ms)) {
-        return -1;
-    }
-    while (sent < len) {
-        DWORD chunk = ((len - sent) > 0x7FFFFFFFUL) ? 0x7FFFFFFFUL : (DWORD)(len - sent);
-        DWORD wrote = 0UL;
-        if (!WriteFile(hal->h, &buf[sent], chunk, &wrote, NULL)) {
-            return -1;
-        }
-        if (wrote == 0UL) {
-            return (sent > 0U) ? (int)sent : 0;
-        }
-        sent += (size_t)wrote;
-    }
-    return (int)sent;
-}
-
-static bool win32_open_serial(const char *port_path, win32_hal_t *hal) {
-    char norm[256];
-    HANDLE h;
-
-    if (!win32_normalize_com_port(port_path, norm, sizeof(norm))) {
-        cli_error_code(CLI_EXIT_USAGE, "invalid serial port '%s'",
-                       (port_path != NULL) ? port_path : "");
-        cli_hint("use a name like COM1");
-        return false;
-    }
-    h = CreateFileA(
-        norm,
-        GENERIC_READ | GENERIC_WRITE,
-        0UL,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
-    if (h == INVALID_HANDLE_VALUE) {
-        (void)cli_port_open_failed(norm);
-        return false;
-    }
-    (void)SetupComm(h, 4096UL, 4096UL);
-    if (!win32_serial_configure(h, 9600UL)) {
-        cli_error_code(CLI_EXIT_CONNECT, "cannot configure serial port '%s' (Windows error %lu)",
-                       norm, (unsigned long)GetLastError());
-        CloseHandle(h);
-        return false;
-    }
-    (void)PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR | PURGE_RXABORT | PURGE_TXABORT);
-
-    hal->h = h;
-    hal->last_rx_timeout_ms = 20UL;
-    hal->last_tx_timeout_ms = 1000UL;
-    hal->timeouts_valid = false;
-    (void)win32_update_timeouts(hal, 20UL, 1000UL);
-    return true;
-}
-
-static void win32_close_hal(win32_hal_t *hal) {
-    if (hal->h != INVALID_HANDLE_VALUE) {
-        CloseHandle(hal->h);
-        hal->h = INVALID_HANDLE_VALUE;
-    }
-}
-
-static int run_win32_server(
+static int run_server(
     const char *port_path,
     const char *pipe_prefix,
     uint8_t max_baud_idx,
@@ -1932,440 +1739,31 @@ static int run_win32_server(
     static olnk_server_t srv;
     static server_events_t events;
     uint64_t started_ms;
-    win32_hal_t hal;
+    desktop_hal_t hal;
     olnk_transport_t tr;
     uint64_t last_ms;
     int exit_code = 0;
 
-    (void)pace_us;
-    if (pipe_prefix != NULL) {
-        (void)cli_usage_error("--pipe is only available on Linux and macOS");
-        cli_hint("use --port COMx on Windows");
-        return (int)CLI_EXIT_USAGE;
-    }
-    if (port_path == NULL) {
-        return cli_usage_error("no serial port given (use --port <COMx>)");
-    }
-
-    hal.h = INVALID_HANDLE_VALUE;
-    if (!win32_open_serial(port_path, &hal)) {
-        return cli_fail();
-    }
-
-    tr.read = win32_hal_read;
-    tr.write = win32_hal_write;
-    tr.set_baud = win32_hal_set_baud;
-    tr.user_data = &hal;
-
-    if (olnk_server_init(&srv, tr, file_drive_set_ops(drives)) != OLNK_OK) {
-        win32_close_hal(&hal);
-        return 1;
-    }
-    if (printers != NULL) {
-        olnk_server_set_printer(&srv, file_printer_set_ops(printers));
-    }
-    srv.link.max_baud_idx = max_baud_idx;
-    srv.link.local_requires_echo = echo_mode;
-    srv.idle_disconnect_ms = idle_timeout_ms;
-    server_events_init(&events, &srv, drives);
-    olnk_server_set_event_callback(&srv, on_server_event, &events);
-
-    install_stop_handlers();
-    server_print_start(port_path, pipe_prefix, max_baud_idx, echo_mode, pace_us, idle_timeout_ms,
-                       drives, printers);
-
-    started_ms = monotonic_ms();
-    last_ms = monotonic_ms();
-    while (!g_stop_requested) {
-        uint8_t buf[64];
-        int n = win32_hal_read(buf, sizeof(buf), 20U, &hal);
-        uint64_t now_ms = monotonic_ms();
-        uint32_t dt_ms = (now_ms >= last_ms) ? (uint32_t)(now_ms - last_ms) : 0UL;
-        last_ms = now_ms;
-
-        if (n < 0) {
-            if (g_stop_requested) {
-                break;
-            }
-            cli_error_code(CLI_EXIT_CONNECT, "lost the connection to the serial port");
-            cli_hint("check the cable and the USB adapter, then start opensvr again");
-            exit_code = (int)CLI_EXIT_CONNECT;
-            summary->lost_port = true;
-            break;
-        }
-        if (n > 0) {
-            olnk_server_feed_bytes(&srv, buf, (size_t)n);
-            last_ms = monotonic_ms();
-        } else if (dt_ms > 0UL) {
-            events.idle_due = (srv.idle_disconnect_ms > 0UL) &&
-                              (srv.srv_state == (uint8_t)OLNK_SRV_IDLE_RX) &&
-                              (srv.link.current_baud_idx > (uint8_t)OLNK_BAUD_9600) &&
-                              ((srv.idle_elapsed_ms + dt_ms) >= srv.idle_disconnect_ms);
-            events.in_tick = true;
-            olnk_server_tick(&srv, dt_ms);
-            events.in_tick = false;
-            events.idle_due = false;
-        }
-    }
-
-    if (cli_verbosity() >= CLI_VERBOSE) {
-        if (events.connected) {
-            char ts[16];
-            srvmsg_timestamp(ts, sizeof(ts));
-            events_session_summary(&events, ts, "session at stop");
-        }
-    }
-    server_summary_collect(summary, &events, started_ms);
-    win32_close_hal(&hal);
-    return exit_code;
-}
-
-#if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-static int run_win32_rcopy(
-    const char *port_path,
-    const char *pipe_prefix,
-    uint32_t pace_us,
-    bool verbose,
-    const char *const *file_paths,
-    size_t file_count
-) {
-    win32_hal_t hal;
-    olnk_transport_t tr;
-    int rc;
-
-    (void)pace_us;
-    if (pipe_prefix != NULL) {
-        (void)cli_usage_error("--pipe is only available on Linux and macOS");
-        cli_hint("use --port COMx on Windows");
-        return (int)CLI_EXIT_USAGE;
-    }
-    if (port_path == NULL) {
-        return cli_usage_error("--rcopy needs a serial port (use --port <COMx>)");
-    }
-
-    hal.h = INVALID_HANDLE_VALUE;
-    if (!win32_open_serial(port_path, &hal)) {
-        return cli_fail();
-    }
-
-    tr.read = win32_hal_read;
-    tr.write = win32_hal_write;
-    tr.set_baud = win32_hal_set_baud;
-    tr.user_data = &hal;
-
-    rc = run_rcopy_over_transport(tr, file_paths, file_count, verbose);
-    win32_close_hal(&hal);
-    return rc;
-}
-#endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
-
-#else /* !defined(_WIN32) */
-
-typedef struct {
-    int rx_fd;
-    int tx_fd;
-    bool is_serial;
-    uint32_t pace_us;
-    uint32_t baud;      /* current line speed, for the TX drain estimate */
-} posix_hal_t;
-
-static speed_t bps_to_termios_speed(uint32_t bps) {
-    switch (bps) {
-        case 1200UL:   return B1200;
-        case 2400UL:   return B2400;
-        case 4800UL:   return B4800;
-        case 9600UL:   return B9600;
-        case 19200UL:  return B19200;
-        case 38400UL:  return B38400;
-        case 57600UL:  return B57600;
-        case 115200UL: return B115200;
-        default:       return B9600;
-    }
-}
-
-static bool posix_serial_configure(int fd, uint32_t bps) {
-    struct termios tio;
-    speed_t spd = bps_to_termios_speed(bps);
-
-    if (tcgetattr(fd, &tio) != 0) {
-        return false;
-    }
-
-    /* Pure POSIX 8N1 raw mode (no cfmakeraw dependency; keep framing-error bytes for 9600 resync) */
-    tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | IGNPAR | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF | IXANY);
-    tio.c_oflag &= (tcflag_t)~(OPOST);
-    tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB | CSTOPB);
-#ifdef CRTSCTS
-    tio.c_cflag &= (tcflag_t)~CRTSCTS;
-#endif
-    tio.c_cflag |= (tcflag_t)(CS8 | CLOCAL | CREAD);
-    tio.c_cc[VMIN] = 0U;
-    tio.c_cc[VTIME] = 0U;
-
-    if ((cfsetispeed(&tio, spd) != 0) || (cfsetospeed(&tio, spd) != 0)) {
-        return false;
-    }
-    /* TCSANOW: callers drain first (posix_wait_tx_empty); TCSADRAIN would
-     * wait on the same unreliable driver drain as tcdrain(). */
-    return tcsetattr(fd, TCSANOW, &tio) == 0;
-}
-
-static void posix_sleep_us(uint32_t us) {
-    struct timeval tv;
-    tv.tv_sec = (time_t)(us / 1000000UL);
-    tv.tv_usec = (suseconds_t)(us % 1000000UL);
-    (void)select(0, NULL, NULL, NULL, &tv);
-}
-
-/* Lets queued TX bytes leave at the old speed before the baud changes.
- * tcdrain() is not used: with the macOS PL2303 driver it took 0.8-7 s after
- * a long session, or never returned, with nothing queued (seen on hardware).
- * That driver also reports TIOCOUTQ = 0 throughout, so in practice the fixed
- * allowance below does the work; it is enough because the speed only changes
- * after the peer has answered, i.e. once our last bytes are already out.
- * Instead poll the queue length (bounded) and allow for the last bytes in the
- * adapter and UART shift register. */
-static void posix_wait_tx_empty(const posix_hal_t *hal) {
-    uint64_t deadline = monotonic_ms() + 2000ULL;
-    uint32_t bps = (hal->baud != 0UL) ? hal->baud : 9600UL;
-    int queued = 0;
-
-    while ((ioctl(hal->tx_fd, TIOCOUTQ, &queued) == 0) && (queued > 0) &&
-           (monotonic_ms() < deadline)) {
-        posix_sleep_us(1000UL);
-    }
-    /* 2 bytes on the wire (10 bits each) plus USB transfer latency */
-    posix_sleep_us((uint32_t)((20UL * 1000000UL) / bps) + 2000UL);
-}
-
-static bool posix_hal_set_baud(uint32_t baudrate, void *ud) {
-    posix_hal_t *hal = (posix_hal_t *)ud;
-    if (!hal->is_serial) {
-        return true; /* Named pipes ignore physical UART baud */
-    }
-    posix_wait_tx_empty(hal);
-    if (!posix_serial_configure(hal->rx_fd, baudrate)) {
-        return false;
-    }
-    hal->baud = baudrate;
-    return true;
-}
-
-static int posix_hal_read(uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    posix_hal_t *hal = (posix_hal_t *)ud;
-    fd_set rfds;
-    struct timeval tv;
-    int rc;
-
-    if (g_abort_io_on_stop && g_stop_requested) {
-        return -1; /* --rcopy was interrupted */
-    }
-
-    FD_ZERO(&rfds);
-    FD_SET(hal->rx_fd, &rfds);
-    tv.tv_sec = (time_t)(timeout_ms / 1000UL);
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000UL) * 1000UL);
-
-    rc = select(hal->rx_fd + 1, &rfds, NULL, NULL, &tv);
-    if (rc < 0) {
-        return (errno == EINTR) ? 0 : -1;
-    }
-    if (rc == 0) {
-        return 0;
-    }
-
-    {
-        ssize_t n = read(hal->rx_fd, buf, len);
-        if (n < 0) {
-            if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) {
-                return 0;
-            }
-            return -1;
-        }
-        if ((n == 0) && hal->is_serial) {
-            /* A readable serial port that returns no data was hung up: the device is gone
-             * (a pipe may also report "no writer" between two clients, so only serial counts). */
-            return -1;
-        }
-        return (int)n;
-    }
-}
-
-static int posix_hal_write(const uint8_t *buf, size_t len, uint32_t timeout_ms, void *ud) {
-    posix_hal_t *hal = (posix_hal_t *)ud;
-    size_t sent = 0U;
-
-    if (g_abort_io_on_stop && g_stop_requested) {
-        return -1; /* --rcopy was interrupted */
-    }
-
-    while (sent < len) {
-        size_t chunk = (hal->pace_us > 0UL) ? 1U : (len - sent);
-        ssize_t n = write(hal->tx_fd, &buf[sent], chunk);
-        if (n > 0) {
-            sent += (size_t)n;
-            if (hal->pace_us > 0UL) {
-                struct timeval ptv;
-                ptv.tv_sec = (time_t)(hal->pace_us / 1000000UL);
-                ptv.tv_usec = (suseconds_t)(hal->pace_us % 1000000UL);
-                (void)select(0, NULL, NULL, NULL, &ptv);
-            }
-            continue;
-        }
-        if ((n < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
-            fd_set wfds;
-            struct timeval tv;
-            int rc;
-            FD_ZERO(&wfds);
-            FD_SET(hal->tx_fd, &wfds);
-            tv.tv_sec = (time_t)(timeout_ms / 1000UL);
-            tv.tv_usec = (suseconds_t)((timeout_ms % 1000UL) * 1000UL);
-            rc = select(hal->tx_fd + 1, NULL, &wfds, NULL, &tv);
-            if (rc <= 0) {
-                return (sent > 0U) ? (int)sent : 0;
-            }
-            continue;
-        }
-        if ((n < 0) && (errno == EINTR)) {
-            continue;
-        }
-        return -1;
-    }
-
-    return (int)sent;
-}
-
-static bool ensure_fifo(const char *path) {
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        if (S_ISFIFO(st.st_mode)) {
-            return true;
-        }
-        cli_error_code(CLI_EXIT_CONNECT, "path exists and is not a named pipe: %s", path);
-        return false;
-    }
-    if (mkfifo(path, 0600) != 0) {
-        cli_error_code(CLI_EXIT_CONNECT, "cannot create named pipe %s: %s", path, strerror(errno));
-        return false;
-    }
-    return true;
-}
-
-static bool posix_open_pipe(const char *prefix, posix_hal_t *hal) {
-    char in_path[512];
-    char out_path[512];
-    uint8_t drain[256];
-
-    if (strlen(prefix) + 8U >= sizeof(in_path)) {
-        cli_error_code(CLI_EXIT_USAGE, "pipe prefix is too long");
-        return false;
-    }
-
-    /* 86Box Named Pipe (COM) convention: 86Box reads .in and writes .out */
-    snprintf(in_path, sizeof(in_path), "%s.in", prefix);
-    snprintf(out_path, sizeof(out_path), "%s.out", prefix);
-
-    if (!ensure_fifo(in_path) || !ensure_fifo(out_path)) {
-        return false;
-    }
-
-    hal->rx_fd = open(out_path, O_RDWR | O_NONBLOCK);
-    if (hal->rx_fd < 0) {
-        cli_error_code(CLI_EXIT_CONNECT, "cannot open %s: %s", out_path, strerror(errno));
-        return false;
-    }
-    hal->tx_fd = open(in_path, O_RDWR | O_NONBLOCK);
-    if (hal->tx_fd < 0) {
-        cli_error_code(CLI_EXIT_CONNECT, "cannot open %s: %s", in_path, strerror(errno));
-        close(hal->rx_fd);
-        hal->rx_fd = -1;
-        return false;
-    }
-    hal->is_serial = false;
-
-    /* Drain any stale bytes left from a previous session */
-    while (read(hal->rx_fd, drain, sizeof(drain)) > 0) {
-        /* discard */
-    }
-
-    return true;
-}
-
-static bool posix_open_serial(const char *port_path, posix_hal_t *hal) {
-    int fd = open(port_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
-    if (fd < 0) {
-        (void)cli_port_open_failed(port_path);
-        return false;
-    }
-    if (!posix_serial_configure(fd, 9600UL)) {
-        cli_warn("could not configure %s (%s); continuing with default settings",
-                port_path, strerror(errno));
-    }
-    (void)tcflush(fd, TCIOFLUSH);
-
-    hal->rx_fd = fd;
-    hal->tx_fd = fd;
-    hal->is_serial = true;
-    hal->baud = 9600UL;
-    return true;
-}
-
-static void posix_close_hal(posix_hal_t *hal) {
-    if (hal->rx_fd >= 0) {
-        close(hal->rx_fd);
-    }
-    if ((hal->tx_fd >= 0) && (hal->tx_fd != hal->rx_fd)) {
-        close(hal->tx_fd);
-    }
-    hal->rx_fd = -1;
-    hal->tx_fd = -1;
-}
-
-static int run_posix_server(
-    const char *port_path,
-    const char *pipe_prefix,
-    uint8_t max_baud_idx,
-    bool echo_mode,
-    uint32_t pace_us,
-    uint32_t idle_timeout_ms,
-    file_drive_set_t *drives,
-    file_printer_set_t *printers,
-    server_summary_t *summary
-) {
-    static olnk_server_t srv;
-    static server_events_t events;
-    uint64_t started_ms;
-    posix_hal_t hal;
-    olnk_transport_t tr;
-    uint64_t last_ms;
-    int exit_code = 0;
-
-    hal.rx_fd = -1;
-    hal.tx_fd = -1;
-    hal.is_serial = false;
-    hal.baud = 0UL;
-    hal.pace_us = pace_us;
+    desktop_hal_init(&hal, pace_us);
+    hal.detect_serial_hup = true;
+    hal.should_abort = server_abort_io;
 
     if (pipe_prefix != NULL) {
-        if (!posix_open_pipe(pipe_prefix, &hal)) {
+        if (!desktop_hal_open_pipe(&hal, pipe_prefix, false)) {
             return cli_fail();
         }
     } else if (port_path != NULL) {
-        if (!posix_open_serial(port_path, &hal)) {
+        if (!desktop_hal_open_serial(&hal, port_path)) {
             return cli_fail();
         }
     } else {
         return cli_usage_error("no serial port given (use --port <device>)");
     }
 
-    tr.read = posix_hal_read;
-    tr.write = posix_hal_write;
-    tr.set_baud = posix_hal_set_baud;
-    tr.user_data = &hal;
+    tr = desktop_hal_transport(&hal);
 
     if (olnk_server_init(&srv, tr, file_drive_set_ops(drives)) != OLNK_OK) {
-        posix_close_hal(&hal);
+        desktop_hal_close(&hal);
         return 1;
     }
     if (printers != NULL) {
@@ -2386,7 +1784,7 @@ static int run_posix_server(
     last_ms = monotonic_ms();
     while (!g_stop_requested) {
         uint8_t buf[64];
-        int n = posix_hal_read(buf, sizeof(buf), 20U, &hal);
+        int n = desktop_hal_read(&hal, buf, sizeof(buf), 20U);
         uint64_t now_ms = monotonic_ms();
         uint32_t dt_ms = (now_ms >= last_ms) ? (uint32_t)(now_ms - last_ms) : 0UL;
         last_ms = now_ms;
@@ -2425,12 +1823,12 @@ static int run_posix_server(
         }
     }
     server_summary_collect(summary, &events, started_ms);
-    posix_close_hal(&hal);
+    desktop_hal_close(&hal);
     return exit_code;
 }
 
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-static int run_posix_rcopy(
+static int run_rcopy(
     const char *port_path,
     const char *pipe_prefix,
     uint32_t pace_us,
@@ -2438,40 +1836,32 @@ static int run_posix_rcopy(
     const char *const *file_paths,
     size_t file_count
 ) {
-    posix_hal_t hal;
+    desktop_hal_t hal;
     olnk_transport_t tr;
     int rc;
 
-    hal.rx_fd = -1;
-    hal.tx_fd = -1;
-    hal.is_serial = false;
-    hal.baud = 0UL;
-    hal.pace_us = pace_us;
+    desktop_hal_init(&hal, pace_us);
+    hal.detect_serial_hup = true;
+    hal.should_abort = server_abort_io;
 
     if (pipe_prefix != NULL) {
-        if (!posix_open_pipe(pipe_prefix, &hal)) {
+        if (!desktop_hal_open_pipe(&hal, pipe_prefix, false)) {
             return cli_fail();
         }
     } else if (port_path != NULL) {
-        if (!posix_open_serial(port_path, &hal)) {
+        if (!desktop_hal_open_serial(&hal, port_path)) {
             return cli_fail();
         }
     } else {
         return cli_usage_error("--rcopy needs a serial port (use --port <device>)");
     }
 
-    tr.read = posix_hal_read;
-    tr.write = posix_hal_write;
-    tr.set_baud = posix_hal_set_baud;
-    tr.user_data = &hal;
-
+    tr = desktop_hal_transport(&hal);
     rc = run_rcopy_over_transport(tr, file_paths, file_count, verbose);
-    posix_close_hal(&hal);
+    desktop_hal_close(&hal);
     return rc;
 }
 #endif /* defined(OPENLNK_HAVE_EMBEDDED_FXB) */
-
-#endif /* !_WIN32 */
 
 /* =========================================================================
  * CLI Argument Parsing & Entrypoint
@@ -2645,9 +2035,7 @@ int main(int argc, char **argv) {
 
     if (rcopy_mode) {
 #if defined(OPENLNK_HAVE_EMBEDDED_FXB)
-        int rc;
-#if defined(_WIN32)
-        rc = run_win32_rcopy(
+        int rc = run_rcopy(
             port_path,
             pipe_prefix,
             pace_us,
@@ -2657,18 +2045,6 @@ int main(int argc, char **argv) {
         );
         mark_shutdown_done();
         return rc;
-#else
-        rc = run_posix_rcopy(
-            port_path,
-            pipe_prefix,
-            pace_us,
-            verbose,
-            rcopy_files,
-            rcopy_file_count
-        );
-        mark_shutdown_done();
-        return rc;
-#endif
 #else
         (void)verbose;
         (void)cli_usage_error("this opensvr build has no embedded FXB.COM");
@@ -2704,9 +2080,8 @@ int main(int argc, char **argv) {
     memset(&summary, 0, sizeof(summary));
     vfat_dir_set_warn_handler(on_vfat_warning);
 
-#if defined(_WIN32)
     {
-        int rc = run_win32_server(
+        int rc = run_server(
             port_path,
             pipe_prefix,
             max_baud_idx,
@@ -2724,25 +2099,4 @@ int main(int argc, char **argv) {
         print_stop_line(&summary);
         return rc;
     }
-#else
-    {
-        int rc = run_posix_server(
-            port_path,
-            pipe_prefix,
-            max_baud_idx,
-            echo_mode,
-            pace_us,
-            idle_timeout_ms,
-            &drives,
-            &printers,
-            &summary
-        );
-        /* Save --dir changes to the host folders and close the spool files. */
-        file_drive_set_close(&drives);
-        file_printer_set_close(&printers);
-        mark_shutdown_done();
-        print_stop_line(&summary);
-        return rc;
-    }
-#endif
 }
