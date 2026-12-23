@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/joberthel/openlnk/compare/v0.4.0...v0.5.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **server:** --burst has been removed from opensvr and openlnk; use --force-echo to require byte-by-byte echo pacing.
+
+### Features
+
+* **server:** default to burst RX, replace --burst with --force-echo ([6fc423a](https://github.com/joberthel/openlnk/commit/6fc423a4908731afce0d13afaffb30da0b3262b3))
+
+
+### Performance Improvements
+
+* **client:** batch FAT allocation and 8 KB data writes in put ([c321c1e](https://github.com/joberthel/openlnk/commit/c321c1e7fd73bf956553989b1805f20b39749fe4))
+
 ## [0.4.0](https://github.com/joberthel/openlnk/compare/v0.3.2...v0.4.0) (2026-12-14)
 
 
